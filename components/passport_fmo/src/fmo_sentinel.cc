@@ -11,10 +11,15 @@
 #include "fmo_aprs.h"
 #include "fmo_crypto.h"
 #include "fmo_host_bridge.h"
+#include "fmo_http.h"
 #include "fmo_mqtt.h"
 #include "fmo_revocation.h"
 #include "fmo_store.h"
 #include "fmo_wire.h"
+#include "fmo_book.h"
+#include "fmo_roll.h"
+#include "fmo_dm.h"
+#include "fmo_retry.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -27,6 +32,7 @@
 #include <cstring>
 #include <ctime>
 #include <new>
+#include <memory>
 #include <string>
 
 extern const char fmo_root_start[] asm("_binary_passport_root_json_start");
@@ -52,6 +58,7 @@ struct FrameHeader {
     uint32_t stream_begin;
     uint16_t size;
     uint8_t codec;
+    bool direct;
     char callsign[13];
 };
 
@@ -60,6 +67,7 @@ struct QueuedFrame {
     uint32_t stream_begin = 0;
     uint16_t size = 0;
     uint8_t codec = 1;
+    bool direct = false;
     char callsign[13]{};
     uint8_t data[kMaxFrameBytes]{};
 };
@@ -100,7 +108,7 @@ struct FrameRing {
         ++dropped;
     }
     void push_frame(uint32_t uid, uint32_t stream_begin, uint8_t codec,
-                    const char *callsign, const uint8_t *data, uint16_t size) {
+                    const char *callsign, const uint8_t *data, uint16_t size, bool direct = false) {
         const size_t need = sizeof(FrameHeader) + size;
         if (need > kRingCapacityBytes) return;
         while (kRingCapacityBytes - used < need) drop_oldest();
@@ -109,6 +117,7 @@ struct FrameRing {
         h.stream_begin = stream_begin;
         h.size = size;
         h.codec = codec;
+        h.direct = direct;
         std::snprintf(h.callsign, sizeof(h.callsign), "%.12s", callsign ? callsign : "");
         write_bytes(&h, sizeof(h));
         write_bytes(data, size);
@@ -125,6 +134,7 @@ struct FrameRing {
         out->stream_begin = h.stream_begin;
         out->size = h.size;
         out->codec = h.codec;
+        out->direct = h.direct;
         std::memcpy(out->callsign, h.callsign, sizeof(out->callsign));
         read_bytes(out->data, h.size);
         return true;
@@ -140,10 +150,14 @@ esp_mqtt_client_handle_t s_mqtt = nullptr;
 uint8_t *s_assembly = nullptr;
 FrameRing *s_ring = nullptr;
 fmo::MqttInbox s_inbox;
+fmo::MuteList s_mutelist;
 fmo::Relay s_relay{};
 bool s_relay_builtin = false;
 uint32_t s_self_uid = 0;
+std::atomic<uint32_t> s_revocation_epoch{0},s_identity_expires{0};
 int64_t s_last_connect_try_us = 0;
+std::atomic<int64_t> s_next_connect_us{0};
+fmo::RetryBackoff s_retry; // control mutex owns the counter
 
 std::atomic<bool> s_mqtt_connected{false};
 std::atomic<bool> s_mqtt_error{false};
@@ -152,6 +166,55 @@ std::atomic<bool> s_suppressed_by_host{false};
 std::atomic<bool> s_breakin_running{false};
 std::atomic<bool> s_start_task_running{false};
 std::atomic<bool> s_want_sentinel{false};
+// The playback worker owns DM state. Connection callbacks only invalidate it.
+fmo::DmSession s_dm;
+std::atomic<bool> s_dm_reset{false};
+char s_self_call[13]{};
+TaskHandle_t s_breakin_task = nullptr; // protected by s_ring_mutex
+
+void breakin_task(void *);
+void notify_breakin() {
+    if (s_breakin_task) xTaskNotifyGive(s_breakin_task);
+}
+void spawn_breakin() {
+    if (s_stop_requested.load() || s_breakin_running.exchange(true)) return;
+    if (xTaskCreate(breakin_task, "fmo_breakin", kBreakinTaskStack, nullptr, 5, &s_breakin_task) != pdPASS) {
+        s_breakin_task = nullptr;
+        s_breakin_running = false;
+        ESP_LOGE(kTag, "Failed to spawn break-in task");
+    }
+}
+void finish_breakin() {
+    // Clear the handle before deleting the task; callbacks cannot notify a
+    // deleted TCB. Frames arriving during cleanup are handed to a successor.
+    xSemaphoreTake(s_ring_mutex, portMAX_DELAY);
+    s_breakin_task = nullptr;
+    s_breakin_running = false;
+    if (s_ring && s_ring->used && !s_stop_requested.load()) spawn_breakin();
+    else { delete s_ring; s_ring = nullptr; }
+    xSemaphoreGive(s_ring_mutex);
+}
+
+bool consume_direct(const QueuedFrame &f) {
+    if (s_dm_reset.exchange(false) || s_dm.expired(esp_timer_get_time())) s_dm.stop();
+    if (!f.direct) return s_dm.state() != fmo::DmState::Idle;
+    if (f.codec != 255) return !s_dm.voice(f.uid, fmo::bare_callsign(f.callsign), esp_timer_get_time());
+    fmo::DmHello hello;
+    const auto control = fmo::dm_control(f.data, f.size, &hello);
+    if (control == fmo::DmControl::Bye) s_dm.stop();
+    else if (control == fmo::DmControl::Hello && !s_mutelist.is_muted(hello.call)) {
+        bool reply = false;
+        if (s_dm.hello(hello, esp_timer_get_time(), &reply) && reply) {
+            char topic[32]{},text[48]{};
+            s_dm.topic(topic);
+            std::snprintf(text,sizeof(text),"DMHELLO,%lu,%s",static_cast<unsigned long>(s_self_uid),s_self_call);
+            // stop_locked waits for this worker before destroying MQTT.
+            if (!s_mqtt_connected.load() || !s_mqtt ||
+                esp_mqtt_client_publish(s_mqtt,topic,text,std::strlen(text),0,0)<0) s_dm.stop();
+        }
+    }
+    return true;
+}
 
 // On-demand top-layer LVGL callsign banner (zero heap when idle).
 lv_obj_t *s_banner_card = nullptr;
@@ -160,8 +223,10 @@ lv_obj_t *s_banner_relay = nullptr;
 
 void breakin_banner_show(const char *callsign, const char *relay_tag) {
     if (!callsign || !callsign[0]) return;
+    const bool wake = fmo::sentinel_wake_enabled();
+    if (!wake && !fmo_screen_is_on()) return;
     if (!bsp_lvgl_lock(60)) return;
-    fmo_wake_for_notice();
+    if (wake) fmo_wake_for_notice();
     if (!s_banner_card) {
         s_banner_card = lv_obj_create(lv_layer_top());
         if (s_banner_card) {
@@ -275,6 +340,14 @@ void free_ring() {
 }
 
 void breakin_task(void *) {
+    // Controls and rejected voice never acquire focus, Wi-Fi performance,
+    // workspace or codec. DM state survives this bounded worker invocation.
+    QueuedFrame first{};
+    bool accepted=false;
+    while(!s_stop_requested.load()&&pop_frame(&first)){
+        if(!consume_direct(first)){accepted=true;break;}
+    }
+    if(!accepted){finish_breakin();vTaskDelete(nullptr);return;}
     ESP_LOGI(kTag, "Voice break-in requested; acquiring audio focus...");
     bool focus_acquired = false;
     bool workspace_acquired = false;
@@ -290,14 +363,14 @@ void breakin_task(void *) {
                  (int)focus_acquired, (int)s_stop_requested.load());
         free_ring();
         const bool suppressed = s_suppressed_by_host.load(std::memory_order_acquire);
-        s_breakin_running.store(false, std::memory_order_release);
         if (focus_acquired && !suppressed) fmo_audio_focus_end_breakin();
+        finish_breakin();
         vTaskDelete(nullptr);
         return;
     }
 
     for (int waited = 0; waited < 1000 && !s_stop_requested.load(std::memory_order_acquire); waited += 20) {
-        if (audio_workspace::acquire(audio_workspace::Owner::Plugin)) {
+        if (audio_workspace::acquire(audio_workspace::Owner::Sentinel)) {
             workspace_acquired = true;
             break;
         }
@@ -309,11 +382,11 @@ void breakin_task(void *) {
     const size_t pcm_bytes = 640 * sizeof(int16_t);
     if (!workspace_acquired || dec_bytes <= 0 || aligned_dec + pcm_bytes > audio_workspace::kBytes) {
         ESP_LOGE(kTag, "Break-in workspace unavailable (acq=%d dec=%d)", (int)workspace_acquired, dec_bytes);
-        if (workspace_acquired) audio_workspace::release(audio_workspace::Owner::Plugin);
+        if (workspace_acquired) audio_workspace::release(audio_workspace::Owner::Sentinel);
         free_ring();
         const bool suppressed = s_suppressed_by_host.load(std::memory_order_acquire);
-        s_breakin_running.store(false, std::memory_order_release);
         if (!suppressed) fmo_audio_focus_end_breakin();
+        finish_breakin();
         vTaskDelete(nullptr);
         return;
     }
@@ -321,6 +394,9 @@ void breakin_task(void *) {
     auto *decoder = reinterpret_cast<OpusDecoder *>(audio_workspace::storage);
     auto *pcm = reinterpret_cast<int16_t *>(audio_workspace::storage + aligned_dec);
     bool decoder_ready = false;
+    std::unique_ptr<fmo::ContactBook> book(new(std::nothrow) fmo::ContactBook);
+    bool book_writable = false,book_loaded=false;
+    bool book_dirty = false;
 
     audio_open = (bsp_audio_init_playback() == ESP_OK) && (bsp_audio_set_format(8000, 16, 1) == ESP_OK);
     if (!audio_open) {
@@ -334,12 +410,16 @@ void breakin_task(void *) {
         QueuedFrame f{};
 
         while (!s_stop_requested.load(std::memory_order_acquire)) {
-            if (!pop_frame(&f)) {
+            const bool opening=accepted;
+            if(opening){f=first;accepted=false;}
+            else if (!pop_frame(&f)) {
                 const int64_t now = esp_timer_get_time();
                 if (now - last_rx_us >= kBreakinSilenceUs) break;
-                vTaskDelay(pdMS_TO_TICKS(5));
+                const int64_t remaining = kBreakinSilenceUs - (now - last_rx_us);
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(std::max<int64_t>(1,(remaining+999)/1000)));
                 continue;
             }
+            if (!opening&&consume_direct(f)) continue;
             const int64_t now = esp_timer_get_time();
             if (last_uid && f.uid != last_uid && now - last_rx_us < 450000 &&
                 !fmo::route_priority_preempts(f.stream_begin, f.uid, last_stream, last_uid)) {
@@ -365,6 +445,14 @@ void breakin_task(void *) {
             if (samples > 0 && samples <= 640) {
                 if (bsp_audio_write(pcm, static_cast<size_t>(samples) * sizeof(int16_t)) == ESP_OK) {
                     ++frames_played;
+                    if(!book_loaded){
+                        book_loaded=true;
+                        book_writable=book&&fmo::load_contact_book(book.get())!=fmo::BookLoad::Unavailable;
+                    }
+                    const uint32_t utc = static_cast<uint32_t>(time(nullptr));
+                    fmo::roll_heard(f.uid,f.callsign,f.stream_begin,utc);
+                    const uint32_t relay_uid = s_relay_builtin ? fmo::kBuiltinRelayBookUid : s_relay.uid;
+                    if (book_writable && book->heard(f.uid,f.callsign,relay_uid,f.stream_begin,utc)) book_dirty = true;
                 }
             }
         }
@@ -373,12 +461,15 @@ void breakin_task(void *) {
 
     breakin_banner_hide();
     sodium_memzero(audio_workspace::storage, audio_workspace::kBytes);
-    audio_workspace::release(audio_workspace::Owner::Plugin);
+    audio_workspace::release(audio_workspace::Owner::Sentinel);
+    if (book_dirty) {
+        if (!fmo::finish_contact_book(std::move(book))) ESP_LOGW(kTag,"Background heard records retained for retry; do not power off");
+        fmo_http_sync_changed();
+    }
+    book.reset();
     uint32_t dropped = 0;
     if (s_ring_mutex && xSemaphoreTake(s_ring_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         if (s_ring) dropped = s_ring->dropped;
-        delete s_ring;
-        s_ring = nullptr;
         xSemaphoreGive(s_ring_mutex);
     }
 
@@ -390,10 +481,10 @@ void breakin_task(void *) {
              (unsigned)esp_get_free_heap_size());
 
     const bool suppressed = s_suppressed_by_host.load(std::memory_order_acquire);
-    s_breakin_running.store(false, std::memory_order_release);
     if (!suppressed) {
         fmo_audio_focus_end_breakin();
     }
+    finish_breakin();
     vTaskDelete(nullptr);
 }
 
@@ -401,9 +492,14 @@ void on_mqtt_event(void *, esp_event_base_t, int32_t id, void *data) {
     auto *e = static_cast<esp_mqtt_event_handle_t>(data);
     if (id == MQTT_EVENT_CONNECTED) {
         s_inbox.reset();
+        s_mutelist.reset();
         s_mqtt_error.store(false, std::memory_order_release);
         s_mqtt_connected.store(true, std::memory_order_release);
         esp_mqtt_client_subscribe(e->client, "FMO/RAW", 0);
+        esp_mqtt_client_subscribe(e->client, "FMO/REGU/MUTELIST/#", 0);
+        char direct_topic[32]{};
+        std::snprintf(direct_topic,sizeof(direct_topic),"FMO/DM/%lu",static_cast<unsigned long>(s_self_uid));
+        esp_mqtt_client_subscribe(e->client,direct_topic,0);
         ESP_LOGI(kTag, "MQTT connected to %s:%u (%s) free=%u",
                  s_relay.host, (unsigned)s_relay.port,
                  s_relay_builtin ? "guest-jwt" : "sas4",
@@ -416,12 +512,41 @@ void on_mqtt_event(void *, esp_event_base_t, int32_t id, void *data) {
             s_mqtt_error.store(true, std::memory_order_release);
         }
         s_inbox.reset();
+        s_mutelist.reset();
+        s_dm_reset = true;
     } else if (id == MQTT_EVENT_DATA) {
         if (s_stop_requested.load(std::memory_order_acquire) || !s_assembly) return;
         const auto kind = s_inbox.feed(e->topic, e->topic_len, e->data, e->data_len,
                                        e->current_data_offset, e->total_data_len,
                                        s_assembly, fmo::kPacketMax);
-        if (kind != fmo::MqttKind::Voice) return;
+        if (kind == fmo::MqttKind::MuteList) {
+            s_mutelist.apply_topic(s_inbox.last_topic, s_assembly, static_cast<size_t>(e->total_data_len));
+            return;
+        }
+        if (kind != fmo::MqttKind::Voice && kind != fmo::MqttKind::Direct) return;
+        const bool direct = kind == fmo::MqttKind::Direct;
+        if (direct) {
+            char expected[32]{};
+            std::snprintf(expected,sizeof(expected),"FMO/DM/%lu",static_cast<unsigned long>(s_self_uid));
+            if (std::strcmp(expected,s_inbox.last_topic)) return;
+        }
+        const uint32_t utc=static_cast<uint32_t>(time(nullptr));
+        if(utc>=s_identity_expires.load()||
+           fmo::revocation_bound_session_state(s_revocation_epoch.load(),utc)!=fmo::SessionRevocation::Allowed){
+            s_mqtt_error=true;s_stop_requested=true;return;
+        }
+        fmo::DmHello hello;
+        if (direct && fmo::dm_control(s_assembly,e->total_data_len,&hello) != fmo::DmControl::Invalid) {
+            if (xSemaphoreTake(s_ring_mutex,pdMS_TO_TICKS(5)) == pdTRUE) {
+                if (!s_ring) s_ring = new(std::nothrow) FrameRing();
+                if (s_ring) {
+                    s_ring->push_frame(0,0,255,"",s_assembly,e->total_data_len,true);
+                    spawn_breakin(); notify_breakin();
+                }
+                xSemaphoreGive(s_ring_mutex);
+            }
+            return;
+        }
 
         fmo::Packet pkt{};
         const size_t total = static_cast<size_t>(e->total_data_len);
@@ -440,7 +565,7 @@ void on_mqtt_event(void *, esp_event_base_t, int32_t id, void *data) {
             }
             return;
         }
-        if (!pkt.count || pkt.uid == s_self_uid) return;
+        if (!pkt.count || pkt.uid == s_self_uid || s_mutelist.is_muted(pkt.callsign)) return;
 
         bool pushed = false;
         if (s_ring_mutex && xSemaphoreTake(s_ring_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
@@ -450,32 +575,31 @@ void on_mqtt_event(void *, esp_event_base_t, int32_t id, void *data) {
                     const auto &fr = pkt.frames[i];
                     if (!fr.data || !fr.size || fr.size > kMaxFrameBytes) continue;
                     s_ring->push_frame(pkt.uid, pkt.stream_begin, fr.codec, pkt.callsign,
-                                       fr.data, static_cast<uint16_t>(fr.size));
+                                       fr.data, static_cast<uint16_t>(fr.size), direct);
                     pushed = true;
                 }
             }
+            if (pushed) { spawn_breakin(); notify_breakin(); }
             xSemaphoreGive(s_ring_mutex);
-        }
-
-        if (pushed && !s_breakin_running.exchange(true, std::memory_order_acq_rel)) {
-            if (xTaskCreate(breakin_task, "fmo_breakin", kBreakinTaskStack, nullptr, 5, nullptr) != pdPASS) {
-                ESP_LOGE(kTag, "Failed to spawn break-in task (free=%u)", (unsigned)esp_get_free_heap_size());
-                s_breakin_running.store(false, std::memory_order_release);
-            }
         }
     }
 }
 
-void stop_locked(bool suppressed_by_host) {
+bool stop_locked(bool suppressed_by_host) {
     s_suppressed_by_host.store(suppressed_by_host, std::memory_order_release);
     s_stop_requested.store(true, std::memory_order_release);
     s_mqtt_connected.store(false, std::memory_order_release);
+    if (xSemaphoreTake(s_ring_mutex,portMAX_DELAY) == pdTRUE) {
+        notify_breakin();
+        xSemaphoreGive(s_ring_mutex);
+    }
+    // Stop callback delivery first, but keep the client alive until DM replies
+    // and the playback worker have completed.
     if (s_mqtt) {
         esp_mqtt_client_stop(s_mqtt);
-        esp_mqtt_client_destroy(s_mqtt);
-        s_mqtt = nullptr;
     }
     s_inbox.reset();
+    s_mutelist.reset();
 
     // Wait synchronously for any active voice break-in playback task to release
     // ES8311 and audio_workspace before full FMO / Xiaozhi / Voice launches.
@@ -484,8 +608,10 @@ void stop_locked(bool suppressed_by_host) {
     }
     if (s_breakin_running.load(std::memory_order_acquire)) {
         ESP_LOGW(kTag, "Break-in task still exiting after 3.5s");
-        return;  // Keep buffers alive until it exits to avoid use-after-free
+        return false;  // Keep buffers alive until it exits to avoid use-after-free
     }
+    if (s_mqtt) { esp_mqtt_client_destroy(s_mqtt); s_mqtt = nullptr; }
+    s_dm.stop();
     if (s_ring_mutex && xSemaphoreTake(s_ring_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         delete s_ring;
         s_ring = nullptr;
@@ -497,24 +623,29 @@ void stop_locked(bool suppressed_by_host) {
         s_assembly = nullptr;
     }
     s_suppressed_by_host.store(false, std::memory_order_release);
+    return true;
 }
 
 void start_locked() {
     if (!fmo::sentinel_enabled()) return;
-    if (s_mqtt && !s_mqtt_error.load(std::memory_order_acquire)) {
-        // Already running or connecting cleanly
-        if (s_mqtt_connected.load(std::memory_order_acquire)) return;
-        const int64_t now = esp_timer_get_time();
-        if (now - s_last_connect_try_us < 25000000) return;
-        // Stale disconnected handle: tear down cleanly before re-authenticating
-        stop_locked(false);
-    } else if (s_mqtt) {
-        stop_locked(false);
+    if (s_mqtt) {
+        if(!s_stop_requested.load()&&!s_mqtt_error.load()){
+            if(s_mqtt_connected.load())return;
+            const int64_t deadline=s_last_connect_try_us+25000000;
+            if(esp_timer_get_time()<deadline){s_next_connect_us=deadline;return;}
+        }
+        // Never overwrite an exiting client's buffers/session. Do not respawn
+        // handshake workers each system tick while teardown is deferred.
+        if(!stop_locked(false)){
+            s_next_connect_us=esp_timer_get_time()+5000000;return;
+        }
     }
 
     const int64_t now_us = esp_timer_get_time();
-    if (s_last_connect_try_us && now_us - s_last_connect_try_us < 15000000) return;
+    if (now_us < s_next_connect_us.load()) return;
+    if (!s_next_connect_us.load()) s_retry.reset();
     s_last_connect_try_us = now_us;
+    s_next_connect_us = s_retry.next(now_us,s_self_uid);
 
     const time_t now_s = time(nullptr);
     if (now_s < 1700000000) {
@@ -548,10 +679,11 @@ void start_locked() {
     }
 
     fmo::Relay relay{};
-    if (!fmo::load_relay(&relay)) {
+    if (identity.user_json.empty() || !fmo::load_relay(&relay)) {
         relay = fmo::builtin_relay();
     }
     const bool builtin = fmo::is_builtin_relay(relay);
+    if(builtin)fmo_http_refresh_guest_secret();
 
     std::string password;
     const bool auth_ok = builtin
@@ -573,6 +705,15 @@ void start_locked() {
     s_relay = relay;
     s_relay_builtin = builtin;
     s_self_uid = identity.uid;
+    std::snprintf(s_self_call,sizeof(s_self_call),"%s",fmo::bare_callsign(identity.callsign));
+    s_dm.bind(identity.uid);
+    s_dm_reset = false;
+    s_revocation_epoch=restored.epoch;
+    s_identity_expires=identity.expires;
+    if(!s_want_sentinel.load()){
+        if(!password.empty())sodium_memzero(password.data(),password.size());
+        stop_locked(true);return;
+    }
     s_stop_requested.store(false, std::memory_order_release);
     s_suppressed_by_host.store(false, std::memory_order_release);
     s_mqtt_error.store(false, std::memory_order_release);
@@ -629,8 +770,7 @@ void start_locked() {
 void sentinel_start_task(void *) {
     ensure_mutexes();
     if (s_ctrl_mutex && xSemaphoreTake(s_ctrl_mutex, pdMS_TO_TICKS(3000)) == pdTRUE) {
-        if (s_want_sentinel.load(std::memory_order_acquire) &&
-            !s_stop_requested.load(std::memory_order_acquire)) {
+        if (s_want_sentinel.load(std::memory_order_acquire)) {
             start_locked();
         }
         xSemaphoreGive(s_ctrl_mutex);
@@ -643,20 +783,28 @@ void sentinel_start_task(void *) {
 
 void fmo_sentinel_on_system_state(bool wifi_connected, bool allow_sentinel) {
     ensure_mutexes();
-    const bool want = wifi_connected && allow_sentinel && fmo::sentinel_enabled();
+    if(allow_sentinel){
+        fmo_http_poll_crls(wifi_connected);
+        fmo_http_poll_sync(wifi_connected,!s_breakin_running.load(std::memory_order_acquire));
+    }
+    const uint32_t utc=static_cast<uint32_t>(time(nullptr));
+    const bool identity_allowed=!s_mqtt||
+        (utc<s_identity_expires.load()&&
+         fmo::revocation_bound_session_state(s_revocation_epoch.load(),utc)==fmo::SessionRevocation::Allowed);
+    const bool want = wifi_connected && allow_sentinel && fmo::sentinel_enabled()&&identity_allowed;
     s_want_sentinel.store(want, std::memory_order_release);
     if (want) {
         // Fast non-blocking check on caller's small stack (e.g. sys_mon 2.5 KB):
         // Never run Ed25519 / cJSON / CBOR certificate verification on sys_mon!
         if (s_mqtt && s_mqtt_connected.load(std::memory_order_acquire) &&
             !s_mqtt_error.load(std::memory_order_acquire)) {
+            s_next_connect_us = 0;
             return;
         }
         const int64_t now_us = esp_timer_get_time();
-        if (s_last_connect_try_us && now_us - s_last_connect_try_us < 15000000) return;
+        if (now_us < s_next_connect_us.load()) return;
         if (time(nullptr) < 1700000000) return;
         if (!s_start_task_running.exchange(true, std::memory_order_acq_rel)) {
-            s_stop_requested.store(false, std::memory_order_release);
             if (xTaskCreate(sentinel_start_task, "fmo_sinit", 6144, nullptr, 3, nullptr) != pdPASS) {
                 s_start_task_running.store(false, std::memory_order_release);
             }
@@ -667,6 +815,7 @@ void fmo_sentinel_on_system_state(bool wifi_connected, bool allow_sentinel) {
     // Teardown path: wait for any in-flight start task, then synchronously stop
     // MQTT and any active voice break-in (tiny stack footprint < 512 B).
     s_stop_requested.store(true, std::memory_order_release);
+    s_next_connect_us = 0;
     for (int waited = 0; s_start_task_running.load(std::memory_order_acquire) && waited < 3000; waited += 20) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }

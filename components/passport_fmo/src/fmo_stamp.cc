@@ -1,7 +1,13 @@
 #include "fmo_stamp.h"
+#ifdef ESP_PLATFORM
+#include "fmo_cloud_flash.h"
+#endif
 #include "fmo_wire.h"
 #include "fmo_host_bridge.h"
 #include "nvs.h"
+#if defined(ESP_PLATFORM) || defined(FMO_KEYED_FLASH)
+#include "fmo_keyed_flash.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -571,6 +577,21 @@ const char *PeerStamps::find(const char *callsign) const {
     for (unsigned i = 0; i < count && i < capacity; ++i) {
         if (std::strcmp(entries[i].callsign, bare) == 0) return entries[i].style_id;
     }
+#if defined(ESP_PLATFORM) || defined(FMO_KEYED_FLASH)
+    if(flash_backed){
+        extern const KeyedSpec peer_spec;
+        PeerStampEntry row;bool found=false;
+        if(keyed_find(peer_spec,bare,&row,&found)!=KeyedLoad::Unavailable&&found){
+            std::strcpy(lookup_style,row.style_id);return lookup_style;
+        }
+    }
+#endif
+#ifdef ESP_PLATFORM
+    PeerStampEntry cloud;bool found=false;
+    if(cloud_style_find(bare,&cloud,&found)==CloudLoad::Ready&&found){
+        std::strcpy(lookup_style,cloud.style_id);return lookup_style;
+    }
+#endif
     return nullptr;
 }
 
@@ -581,22 +602,55 @@ bool PeerStamps::remember(const char *callsign, const char *style_id) {
         if (std::strcmp(entries[i].callsign, bare) == 0) {
             if (std::strcmp(entries[i].style_id, style_id) == 0) return false;
             std::strcpy(entries[i].style_id, style_id);
+            dirty[i]=true;
             return true;
         }
     }
+#if defined(ESP_PLATFORM) || defined(FMO_KEYED_FLASH)
+    if(flash_backed){
+        extern const KeyedSpec peer_spec;
+        PeerStampEntry row;bool found=false,room=false;unsigned slots=0;
+        if(keyed_find(peer_spec,bare,&row,&found,&room,&slots)==KeyedLoad::Unavailable||!room)return false;
+        if(found&&!std::strcmp(row.style_id,style_id))return false;
+        if(!found){
+            auto bucket=[](const char *p){
+                uint32_t h=2166136261u;for(;*p;++p){h^=uint8_t(*p);h*=16777619u;}return h%kKeyedBuckets;
+            };
+            unsigned pending=0;
+            for(unsigned i=0;i<count;++i)if(dirty[i]&&bucket(entries[i].callsign)==bucket(bare)){
+                bool present=false;
+                if(keyed_find(peer_spec,entries[i].callsign,&row,&present)==KeyedLoad::Unavailable)return false;
+                if(!present)++pending;
+            }
+            if(pending>=slots)return false;
+        }
+    }
+#endif
     if (count == capacity) {
-        // Shift oldest out to keep recently active peer styles fresh.
+#if defined(ESP_PLATFORM) || defined(FMO_KEYED_FLASH)
+        if(flash_backed){
+            extern const KeyedSpec peer_spec;
+            PeerStampEntry row;bool found=false,room=false;
+            if(keyed_find(peer_spec,bare,&row,&found,&room)==KeyedLoad::Unavailable||!room||
+               !save_peer_stamps(*this))return false;
+            if(keyed_find(peer_spec,bare,&row,&found,&room)==KeyedLoad::Unavailable||!room)return false;
+            if(found&&!std::strcmp(row.style_id,style_id))return false;
+            std::fill(std::begin(dirty),std::end(dirty),false);
+        }
+#endif
         for (unsigned i = 1; i < capacity; ++i) entries[i - 1] = entries[i];
+        for (unsigned i = 1; i < capacity; ++i) dirty[i - 1] = dirty[i];
         --count;
     }
     auto &e = entries[count++];
     e = {};
     std::strcpy(e.callsign, bare);
     std::strcpy(e.style_id, style_id);
+    dirty[count-1]=true;
     return true;
 }
 
-StampLoad load_peer_stamps(PeerStamps *out) {
+StampLoad load_legacy_peer_stamps(PeerStamps *out) {
     if (!out) return StampLoad::Unavailable;
     std::lock_guard<std::mutex> guard(stamp_mutex);
     nvs_handle_t h;
@@ -628,12 +682,14 @@ StampLoad load_peer_stamps(PeerStamps *out) {
         if (!valid_call_key(loaded.entries[i].callsign) || !stamp_style_valid(loaded.entries[i].style_id)) {
             return StampLoad::Unavailable;
         }
+        for(unsigned j=0;j<i;++j)
+            if(!std::strcmp(loaded.entries[j].callsign,loaded.entries[i].callsign))return StampLoad::Unavailable;
     }
     *out = loaded;
     return StampLoad::Ready;
 }
 
-bool save_peer_stamps(const PeerStamps &stamps) {
+bool save_legacy_peer_stamps(const PeerStamps &stamps) {
     if (stamps.count > PeerStamps::capacity) return false;
     const size_t n = 12 + stamps.count * kPeerSlotSize;
     std::vector<uint8_t> bytes(n, 0);
@@ -655,4 +711,75 @@ bool save_peer_stamps(const PeerStamps &stamps) {
     nvs_close(h);
     return ok;
 }
+#if defined(ESP_PLATFORM) || defined(FMO_KEYED_FLASH)
+namespace {
+bool peer_valid(const uint8_t *p){
+    const auto *row=reinterpret_cast<const PeerStampEntry *>(p);
+    return valid_call_key(row->callsign)&&row->style_id[7]==0&&stamp_style_valid(row->style_id);
+}
+void peer_merge(uint8_t *old,const uint8_t *incoming){std::memcpy(old,incoming,sizeof(PeerStampEntry));}
+}
+extern const KeyedSpec peer_spec={"psty_idx",sizeof(PeerStampEntry),peer_valid,peer_merge};
+static_assert(sizeof(PeerStampEntry)==21,"Peer flash encoding must have no padding");
+StampLoad load_peer_stamps(PeerStamps *out){
+    if(!out)return StampLoad::Unavailable;
+    PeerStamps loaded;unsigned total=0;
+    const auto state=keyed_page(peer_spec,0,loaded.entries,PeerStamps::capacity,&total);
+    if(state==KeyedLoad::Unavailable)return StampLoad::Unavailable;
+    if(state==KeyedLoad::Missing){
+        const auto legacy=load_legacy_peer_stamps(&loaded);
+        if(legacy==StampLoad::Unavailable)return legacy;
+        loaded.flash_backed=true;*out=loaded;return legacy;
+    }
+    loaded.count=std::min(total,PeerStamps::capacity);loaded.flash_backed=true;*out=loaded;
+    return StampLoad::Ready;
+}
+bool save_peer_stamps(const PeerStamps &stamps){
+    if(stamps.count>PeerStamps::capacity)return false;
+    // Validate even clean cache rows; never create a selector from a damaged
+    // working set. Only dirty rows may replace durable styles.
+    for(unsigned i=0;i<stamps.count;++i){
+        if(!peer_valid(reinterpret_cast<const uint8_t *>(&stamps.entries[i])))return false;
+        for(unsigned j=0;j<i;++j)if(!std::strcmp(stamps.entries[i].callsign,stamps.entries[j].callsign))return false;
+    }
+    unsigned total=0;const auto state=keyed_page(peer_spec,0,nullptr,0,&total);
+    if(state==KeyedLoad::Unavailable)return false;
+    if(state==KeyedLoad::Missing){
+        std::unique_ptr<PeerStamps> legacy(new(std::nothrow) PeerStamps);
+        if(!legacy||load_legacy_peer_stamps(legacy.get())==StampLoad::Unavailable||
+           !keyed_save(peer_spec,legacy->entries,legacy->count))return false;
+    }
+    std::unique_ptr<PeerStampEntry[]> updates(new(std::nothrow) PeerStampEntry[stamps.count]);
+    if(stamps.count&&!updates)return false;
+    unsigned n=0;
+    for(unsigned i=0;i<stamps.count;++i)if(!stamps.flash_backed||stamps.dirty[i])updates[n++]=stamps.entries[i];
+    if(!keyed_save(peer_spec,updates.get(),n))return false;
+    std::fill(std::begin(stamps.dirty),std::end(stamps.dirty),false);
+    return true;
+}
+bool peer_stamps_page(const PeerStamps &stamps,unsigned offset,PeerStampEntry *rows,unsigned limit,unsigned *total){
+    return save_peer_stamps(stamps)&&keyed_page(peer_spec,offset,rows,limit,total)!=KeyedLoad::Unavailable;
+}
+bool peer_stamps_visit(const PeerStamps &stamps,void *ctx,bool (*visit)(void *,const PeerStampEntry &),unsigned *total){
+    if(!visit||!total||!save_peer_stamps(stamps))return false;
+    struct Visitor {void *ctx;bool (*fn)(void *,const PeerStampEntry &);} v{ctx,visit};
+    return keyed_visit(peer_spec,&v,[](void *p,const uint8_t *row){
+        auto &v=*static_cast<Visitor *>(p);PeerStampEntry s;std::memcpy(&s,row,sizeof(s));return v.fn(v.ctx,s);
+    },total)==KeyedLoad::Ready;
+}
+#else
+StampLoad load_peer_stamps(PeerStamps *out){return load_legacy_peer_stamps(out);}
+bool save_peer_stamps(const PeerStamps &stamps){return save_legacy_peer_stamps(stamps);}
+bool peer_stamps_page(const PeerStamps &stamps,unsigned offset,PeerStampEntry *rows,unsigned limit,unsigned *total){
+    if(!total||(limit&&!rows)||stamps.count>PeerStamps::capacity||limit>PeerStamps::capacity)return false;
+    *total=stamps.count;
+    for(unsigned i=0;i<limit&&offset+i<stamps.count;++i)rows[i]=stamps.entries[offset+i];
+    return true;
+}
+bool peer_stamps_visit(const PeerStamps &stamps,void *ctx,bool (*visit)(void *,const PeerStampEntry &),unsigned *total){
+    if(!visit||!total||stamps.count>PeerStamps::capacity)return false;
+    for(unsigned i=0;i<stamps.count;++i)if(!visit(ctx,stamps.entries[i]))return false;
+    *total=stamps.count;return true;
+}
+#endif
 } // namespace fmo

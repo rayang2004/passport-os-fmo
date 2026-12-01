@@ -192,13 +192,14 @@ bool nearby_beacon(const PeerAnnouncement &event,const char *grid,uint32_t *dist
     if(!aprs_distance_km_raw(grid,event.latitude,event.longitude,&km)||km>80.0)return false;
     *distance_m=static_cast<uint32_t>(std::round(km*1000));return true;
 }
-void PeerMetaCache::remember(const PeerMeta &meta){
-    if(!meta.callsign[0])return;
+bool PeerMetaCache::remember(const PeerMeta &meta){
+    if(!meta.callsign[0])return false;
     unsigned slot=count;
     for(unsigned i=0;i<count;++i){
         if(same_bare_call(entries[i].callsign,meta.callsign)){slot=i;break;}
     }
     PeerMeta merged=meta;
+    bool changed=true;
     if(slot<count){
         const auto &prev=entries[slot];
         if(!merged.latitude[0]&&prev.latitude[0])std::strcpy(merged.latitude,prev.latitude);
@@ -209,6 +210,10 @@ void PeerMetaCache::remember(const PeerMeta &meta){
         if((!merged.qth[0]||!std::strcmp(merged.qth,"Hello FMO"))&&prev.qth[0]&&std::strcmp(prev.qth,"Hello FMO")!=0)std::strcpy(merged.qth,prev.qth);
         else if(!merged.qth[0]&&prev.qth[0])std::strcpy(merged.qth,prev.qth);
         if(!merged.relay_name[0]&&prev.relay_name[0])std::strcpy(merged.relay_name,prev.relay_name);
+        changed=std::strcmp(prev.callsign,merged.callsign)||std::strcmp(prev.latitude,merged.latitude)||
+                std::strcmp(prev.longitude,merged.longitude)||std::strcmp(prev.frequency,merged.frequency)||
+                std::strcmp(prev.rig,merged.rig)||std::strcmp(prev.antenna,merged.antenna)||
+                std::strcmp(prev.qth,merged.qth)||std::strcmp(prev.relay_name,merged.relay_name);
     }else if(count<capacity){
         ++count;
     }else{
@@ -224,6 +229,7 @@ void PeerMetaCache::remember(const PeerMeta &meta){
     }
     for(unsigned i=slot;i>0;--i)entries[i]=entries[i-1];
     entries[0]=merged;
+    return changed;
 }
 const PeerMeta *PeerMetaCache::find(const char *call) const {
     if(!call||!*call)return nullptr;

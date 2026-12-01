@@ -30,6 +30,9 @@ struct PeerStamps {
     static constexpr unsigned capacity = 64;
     PeerStampEntry entries[capacity]{};
     unsigned count = 0;
+    bool flash_backed = false;
+    mutable bool dirty[capacity]{};
+    mutable char lookup_style[8]{};
     const char *find(const char *callsign) const;
     bool remember(const char *callsign, const char *style_id);
 };
@@ -64,4 +67,7 @@ bool clear_custom_stamp_image(StampConfig *cfg);
 
 StampLoad load_peer_stamps(PeerStamps *out);
 bool save_peer_stamps(const PeerStamps &stamps);
+bool peer_stamps_page(const PeerStamps &,unsigned offset,PeerStampEntry *,
+                      unsigned limit,unsigned *total);
+bool peer_stamps_visit(const PeerStamps &,void *,bool (*)(void *,const PeerStampEntry &),unsigned *total);
 }

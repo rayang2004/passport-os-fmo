@@ -168,9 +168,11 @@ struct SwitchGuard {
 // 天气/SNTP/上传服务无感),是待机电流的最大单项优化。
 WifiPowerSaveLevel power_save_level_for(passport_app_id_t id) {
 #ifdef ESP_PLATFORM
+    if (audio_focus::breakin_active()) return WifiPowerSaveLevel::PERFORMANCE;
     if (audio_focus::background_active()) return WifiPowerSaveLevel::BALANCED;
 #endif
     if (const passport_plugin_t *p = passport_plugin_find_by_app_id(id)) {
+        if (p->realtime_wifi && p->realtime_wifi()) return WifiPowerSaveLevel::PERFORMANCE;
         return (p->caps & PASSPORT_PLUGIN_CAP_BALANCED_WIFI)
             ? WifiPowerSaveLevel::BALANCED : WifiPowerSaveLevel::LOW_POWER;
     }
@@ -498,13 +500,18 @@ void app_registry_switch_to(passport_app_id_t id) {
 
     if (id != APP_ID_XIAOZHI) s_start_xiaozhi_conversation = false;
     const passport_app_t *current = app_registry_get_by_id(s_active_id);
+    bool plugin_busy=false;
+    for(size_t i=0;i<passport_plugin_count();++i){
+        const auto *p=passport_plugin_at(i,nullptr);
+        if(p&&p->http_busy&&p->http_busy()){plugin_busy=true;break;}
+    }
 #ifdef ESP_PLATFORM
     const bool focus_owns_leave = audio_focus::will_keep_background(s_active_id, id) ||
                                   audio_focus::will_suspend_for_exclusive(s_active_id, id);
 #else
     const bool focus_owns_leave = false;
 #endif
-    if (boot_chime_busy() || (!feedback_allowed(id) && !ui_sfx_prepare_stop()) ||
+    if (plugin_busy || boot_chime_busy() || (!feedback_allowed(id) && !ui_sfx_prepare_stop()) ||
         (!focus_owns_leave && current && current->prepare_stop && !current->prepare_stop())) {
         if (s_pending_target.exchange(id) == APP_ID_COUNT)
             ESP_LOGI(TAG, "Deferring switch until current worker releases resources");

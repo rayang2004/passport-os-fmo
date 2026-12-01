@@ -11,7 +11,7 @@ bool callsign_ok(const char *s) {
     for (size_t i=0;i<12;++i) {
         const unsigned char c=s[i];
         if (!c) { ended=true; continue; }
-        if (ended || !((c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='/')) return false;
+        if (ended || !((c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='/'||(c=='.'&&i==1&&s[0]=='P'))) return false;
     }
     return s[0]!=0;
 }
@@ -27,6 +27,8 @@ bool parse_rx_callsign(const uint8_t *raw, char out[13]) {
     for (size_t i = start; i < len; ++i) {
         unsigned char c = raw[i];
         if (c >= 'a' && c <= 'z') c = static_cast<unsigned char>(c - 'a' + 'A');
+        // Canonicalize the compatibility prefix for QSO, APRS and mute lookup.
+        if(c=='.'&&j==1&&out[0]=='P')c='-';
         if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '/' || c == '_')) {
             return false;
         }
@@ -50,6 +52,21 @@ uint32_t crc32(const uint8_t *p, size_t n) {
     uint32_t c=0xffffffffu;
     while(n--) { c^=*p++; for(unsigned i=0;i<8;++i)c=(c>>1)^(0xedb88320u&(0u-(c&1))); }
     return ~c;
+}
+bool voice_header_callsign(const char *call,bool compat,char out[13]){
+    if(!out)return false;
+    std::memset(out,0,13);
+    if(!call)return false;
+    if(call[0]=='P'&&(call[1]=='-'||call[1]=='.'))call+=2;
+    const size_t n=strnlen(call,13);
+    if(!n||n>12)return false;
+    out[0]='P';out[1]=compat?'.':'-';
+    for(size_t i=0;i<n&&i<10;++i){
+        const char c=call[i];
+        if(!((c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='/'||c=='-')){out[0]=0;return false;}
+        out[i+2]=c;
+    }
+    return true;
 }
 bool parse_packet(const uint8_t *p, size_t n, Packet *out) {
     if (!out) return false;

@@ -112,6 +112,9 @@ typedef struct {
     // (e.g., entering the plugin itself, Xiaozhi, Voice, or Wi-Fi setup), the
     // plugin must stop any background sentinel/break-in synchronously.
     void (*on_system_state)(bool wifi_connected, bool allow_sentinel);
+    // Optional foreground voice activity; keep host wake/transition policy in
+    // agreement with the plugin's realtime Wi-Fi request.
+    bool (*realtime_wifi)(void);
 } passport_plugin_t;
 
 void passport_plugin_set_host(const passport_plugin_host_t *host);

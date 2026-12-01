@@ -4,6 +4,7 @@
 #include "apps/netease/netease_controls.h"
 #include "launcher/ok_gesture.h"
 static int starts,stops,keys;
+static bool maintenance_busy=false;
 static lv_obj_t *screens[APP_ID_COUNT]{};
 static int conversation_requests=0;
 void xiaozhi_app_request_conversation(){
@@ -338,6 +339,21 @@ int main(){
  assert(app_registry_take_clean_launch()==APP_ID_MUSE);
  app_registry_switch_to(APP_ID_MUSE);assert(app_registry_get_active()==APP_ID_MUSE&&mock_restarts==3);
  mock_largest=40000;mock_free=100000;
+ static passport_plugin_t maintenance{};
+ maintenance.id="maintenance";maintenance.name="maintenance";
+ maintenance.http_busy=[](){return maintenance_busy;};
+ maintenance.caps=PASSPORT_PLUGIN_CAP_BALANCED_WIFI;
+ maintenance.realtime_wifi=[](){return maintenance_busy;};
+ const auto maintenance_id=passport_plugin_register(&maintenance,APP_ID_COUNT);
+ assert(maintenance_id>=APP_ID_COUNT);
+ assert(power_save_level_for(static_cast<passport_app_id_t>(maintenance_id))==WifiPowerSaveLevel::BALANCED);
+ maintenance_busy=true;
+ assert(power_save_level_for(static_cast<passport_app_id_t>(maintenance_id))==WifiPowerSaveLevel::PERFORMANCE);
+ maintenance_busy=true;const auto retained=mock_active;const auto stop_count=stops;
+ app_registry_switch_to(APP_ID_HOME);
+ assert(s_pending_target==APP_ID_HOME&&app_registry_get_active()==APP_ID_MUSE&&mock_active==retained&&stops==stop_count);
+ maintenance_busy=false;app_registry_process_pending_switch();
+ assert(app_registry_get_active()==APP_ID_HOME&&s_pending_target==APP_ID_COUNT);
  mock_active=nullptr;for(auto *p:mock_screens)delete p;mock_screens.clear();
  delete s_switch_mutex;delete s_display_awake_lock;
  puts("Registry: pending worker gate, feedback ownership, single click, wake gesture, latest target and screen lifecycle, clean launch PASS");

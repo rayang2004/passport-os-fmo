@@ -69,6 +69,7 @@ int httpd_resp_set_hdr(httpd_req_t*,const char *key,const char *value){if(!strcm
 int httpd_resp_send(httpd_req_t*,const char *data,size_t n){reply.assign(data,n);return 0;}
 namespace fmo {
 struct Credential {uint32_t uid=0;uint8_t fingerprint[32]{};};
+bool load_callsign(char out[13]){strcpy(out,"BG0TEST");return true;}
 bool public_identity(std::string *pub,Credential *c,std::string*){assert(wall>1700000000);++identity_reads;*pub=has_identity?"public-key":"";c->uid=has_identity?123:0;return has_identity;}
 std::string base64url(const uint8_t*,size_t){return "fingerprint";}
 }
@@ -81,7 +82,7 @@ body='#include "fmo_host_bridge.h"\n'+'\n'.join(function(http,s) for s in ['esp_
 main=r'''
 int main(){
  httpd_req_t get;
- reset();assert(fmo_http_ca(&get)==0&&!busy&&starts==0&&stops==0&&identity_reads==1&&opens==1&&closes==1&&request_url.find("&fp=fingerprint")!=std::string::npos);
+ reset();assert(fmo_http_ca(&get)==0&&!busy&&starts==0&&stops==0&&identity_reads==1&&opens==1&&closes==1&&request_url.find("&fp=fingerprint&call=BG0TEST")!=std::string::npos);
  reset();wall=0;sync_after=3;assert(fmo_http_ca(&get)==0&&!busy&&starts==1&&stops==1&&!ntp_running&&delays==3&&mono==300000&&identity_reads==1&&opens==1);
  reset();wall=0;ntp_running=true;clock_callback=on_time_sync;sync_after=2;assert(fmo_http_ca(&get)==0&&!busy&&starts==0&&stops==0&&ntp_running); // Preserve another owner's SNTP.
  reset();wall=0;assert(fmo_http_ca(&get)==-1&&!busy&&starts==1&&stops==1&&opens==0&&identity_reads==0&&delays==100&&mono==10000000&&failure.find("校准")!=std::string::npos);

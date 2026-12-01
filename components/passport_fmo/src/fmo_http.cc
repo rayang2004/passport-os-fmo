@@ -1,5 +1,6 @@
 #include "fmo_http.h"
 #include "fmo_store.h"
+#include "fmo_wire.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
@@ -18,13 +19,27 @@
 #include <unistd.h>
 #endif
 #include "fmo_book.h"
+#ifdef ESP_PLATFORM
+#include "fmo_book_flash.h"
+#endif
 #include "fmo_stamp.h"
 #include "fmo_beep.h"
 #include "fmo_aprs.h"
 #include "fmo_revocation.h"
 #include "fmo_crl_store.h"
+#include "fmo_refresh_schedule.h"
+#include "fmo_operation.h"
+#include "fmo_sync_schedule.h"
+#include "fmo_roll.h"
+#include "fmo_cloud.h"
+#ifdef ESP_PLATFORM
+#include "fmo_cloud_flash.h"
+#include "fmo_keyed_flash.h"
+#endif
+#include "fmo_gallery.h"
 #include "esp_heap_caps.h"
 #include <new>
+#include <mutex>
 #include "fmo_host_bridge.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -36,7 +51,29 @@
 extern const char fmo_root_start[] asm("_binary_passport_root_json_start");
 namespace {
 std::atomic<bool> busy{false};
-struct Busy { Busy(){busy=true;} ~Busy(){busy=false;} };
+std::atomic<unsigned> maintenance_active{0};
+#ifdef ESP_PLATFORM
+fmo::OperationGate operation;
+struct Operation {
+    bool owned=false,ready=true;
+    explicit Operation(bool heavy=true){
+        if(!heavy)return;
+        owned=operation.request();
+        if(!owned){ready=false;return;}
+        const auto deadline=esp_timer_get_time()+3000000;
+        while(!operation.ready()&&esp_timer_get_time()<deadline)
+            vTaskDelay(pdMS_TO_TICKS(20));
+        ready=operation.ready();
+        if(!ready){operation.cancel();if(!operation.active())operation.parked(false);owned=false;}
+    }
+    ~Operation(){operation.changed();if(owned){operation.cancel();if(!operation.active())operation.parked(false);}}
+};
+#endif
+struct Busy {
+    bool acquired;
+    Busy():acquired(!busy.exchange(true)){}
+    ~Busy(){if(acquired)busy=false;}
+};
 using Json=std::unique_ptr<cJSON,decltype(&cJSON_Delete)>;
 esp_err_t send(httpd_req_t *r,cJSON *o,int status=200){char *text=cJSON_PrintUnformatted(o);httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");if(status!=200)httpd_resp_set_status(r,"400 Bad Request");auto e=httpd_resp_sendstr(r,text?text:"{\"error\":\"oom\"}");cJSON_free(text);return e;}
 esp_err_t fail(httpd_req_t *r,const char *text,const char *code=nullptr){Json j(cJSON_CreateObject(),cJSON_Delete);cJSON_AddStringToObject(j.get(),"error",text);if(code)cJSON_AddStringToObject(j.get(),"code",code);return send(r,j.get(),400);}
@@ -204,21 +241,14 @@ bool provider_crl_url(const char *url){
     }
     return true;
 }
-esp_err_t refresh_crls(httpd_req_t *r){
-    if(!WifiManager::GetInstance().HasStationIp())return fail(r,"设备尚未连接可上网的Wi-Fi，请先连接路由器后再检查吊销列表","wifi_required");
-    if(const char *error=ensure_ca_clock())return fail(r,error);
-    std::string pub,error;fmo::Credential identity;
-    if(!fmo::public_identity(&pub,&identity,&error))return fail(r,"请先取得有效的本机证书");
-    static int64_t next_request=0;
-    const int64_t now_us=esp_timer_get_time();
-    if(now_us<next_request)return fail(r,"吊销查询请间隔15秒");
-    next_request=now_us+15000000;
-    const size_t min_free=
+Json crl_report(const fmo::Credential &identity,const char **failure,bool background=false){
+    *failure=nullptr;
+    const size_t min_free=background?57344u:
 #ifdef ESP_PLATFORM
         fmo_http_lan_active()?57344u:
 #endif
         98304u;
-    const size_t min_largest=
+    const size_t min_largest=background?28672u:
 #ifdef ESP_PLATFORM
         fmo_http_lan_active()?28672u:
 #endif
@@ -229,18 +259,19 @@ esp_err_t refresh_crls(httpd_req_t *r){
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),(unsigned)min_free,
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),(unsigned)min_largest);
 #endif
-        return fail(r,"空闲内存不足，请退出音频应用后重试");
+        *failure="空闲内存不足，请退出音频应用后重试";
+        return Json(nullptr,cJSON_Delete);
     }
     const auto restored=fmo::revocation_restore(identity,fmo_root_start,time(nullptr));
     std::string urls[2];
     {
         Json root(cJSON_Parse(fmo_root_start),cJSON_Delete),inter(cJSON_Parse(identity.intermediate_json.c_str()),cJSON_Delete);
-        if(!root||!inter)return fail(r,"吊销查询内存不足");
+        if(!root||!inter){*failure="吊销查询内存不足";return Json(nullptr,cJSON_Delete);}
         if(const char *u=field(cJSON_GetObjectItemCaseSensitive(root.get(),"extensions"),"crl"))urls[0]=u;
         if(const char *u=field(cJSON_GetObjectItemCaseSensitive(inter.get(),"extensions"),"crl"))urls[1]=u;
     }
     Json report(cJSON_CreateObject(),cJSON_Delete);
-    if(!report)return fail(r,"吊销查询内存不足");
+    if(!report){*failure="吊销查询内存不足";return report;}
     for(unsigned level=0;level<2;++level){
         const auto kind=level?fmo::CrlLevel::User:fmo::CrlLevel::Root;
         const char *url=urls[level].empty()?nullptr:urls[level].c_str();
@@ -256,12 +287,12 @@ esp_err_t refresh_crls(httpd_req_t *r){
 #endif
         }
         // TLS is already closed before signature verification allocates CBOR.
-        const size_t verify_free=
+        const size_t verify_free=background?24576u:
 #ifdef ESP_PLATFORM
             fmo_http_lan_active()?24576u:
 #endif
             32768u;
-        const size_t verify_largest=
+        const size_t verify_largest=background?14336u:
 #ifdef ESP_PLATFORM
             fmo_http_lan_active()?14336u:
 #endif
@@ -302,7 +333,19 @@ esp_err_t refresh_crls(httpd_req_t *r){
     const auto state=fmo::revocation_state(identity,time(nullptr));
     cJSON_AddStringToObject(report.get(),"state",state==fmo::RevocationState::Revoked?"revoked":state==fmo::RevocationState::Current?"current":"unknown");
     cJSON_AddStringToObject(report.get(),"persistence","signed_banks");cJSON_AddBoolToObject(report.get(),"enforced",true);
-    return send(r,report.get());
+    return report;
+}
+esp_err_t refresh_crls(httpd_req_t *r){
+    if(!WifiManager::GetInstance().HasStationIp())return fail(r,"设备尚未连接可上网的Wi-Fi，请先连接路由器后再检查吊销列表","wifi_required");
+    if(const char *error=ensure_ca_clock())return fail(r,error);
+    std::string pub,error;fmo::Credential identity;
+    if(!fmo::public_identity(&pub,&identity,&error))return fail(r,"请先取得有效的本机证书");
+    static int64_t next_request=0;
+    const int64_t now_us=esp_timer_get_time();
+    if(now_us<next_request)return fail(r,"吊销查询请间隔15秒");
+    next_request=now_us+15000000;
+    const char *failure=nullptr;auto report=crl_report(identity,&failure);
+    return report?send(r,report.get()):fail(r,failure?failure:"吊销查询失败");
 }
 const char *forward_photo(httpd_req_t *r,esp_http_client_handle_t client,int64_t deadline){
     char chunk[512];size_t sent=0;
@@ -357,7 +400,12 @@ esp_err_t status(httpd_req_t *r){
         cJSON_AddNumberToObject(bp,"custom_samples",bc.custom_samples);
     }
     cJSON_AddBoolToObject(j.get(),"sentinel_boot",fmo::sentinel_boot_enabled());
+    cJSON_AddBoolToObject(j.get(),"sentinel_wake",fmo::sentinel_wake_enabled());
+    cJSON_AddBoolToObject(j.get(),"auto_sync",fmo::auto_sync_enabled());
     cJSON_AddBoolToObject(j.get(),"compat_tx",fmo::compat_tx_enabled());
+    char configured_call[13]{};
+    if(fmo::load_callsign(configured_call))cJSON_AddStringToObject(j.get(),"configured_callsign",configured_call);
+    cJSON_AddBoolToObject(j.get(),"guest_ready",!ready&&!pub.empty()&&fmo::guest_identity_available());
     fmo::Relay relay{};const bool has_saved_relay=fmo::load_relay(&relay);
     if(has_saved_relay){auto *v=cJSON_AddObjectToObject(j.get(),"relay");cJSON_AddStringToObject(v,"host",relay.host);cJSON_AddStringToObject(v,"callsign",relay.callsign);cJSON_AddNumberToObject(v,"uid",relay.uid);cJSON_AddNumberToObject(v,"port",relay.port);cJSON_AddStringToObject(v,"fingerprint",fmo::base64url(relay.fingerprint,32).c_str());}
     {
@@ -383,16 +431,49 @@ esp_err_t status(httpd_req_t *r){
 }
 esp_err_t contact_status(httpd_req_t *r,unsigned page){
     Json j(cJSON_CreateObject(),cJSON_Delete);
-    auto book=std::make_unique<fmo::ContactBook>();const auto loaded=fmo::load_contact_book(book.get());
     auto psty=std::make_unique<fmo::PeerStamps>();const bool has_psty=psty&&fmo::load_peer_stamps(psty.get())==fmo::StampLoad::Ready;
-    cJSON_AddBoolToObject(j.get(),"contacts_available",loaded!=fmo::BookLoad::Unavailable);
+    fmo::Contact rows[8];unsigned total=0;
+    uint32_t generation=0;bool available=false;
+    if(page<=fmo::kContactStorageCapacity/8){
+#if defined(ESP_PLATFORM) || defined(FMO_BOOK_FLASH)
+        available=fmo::flash_book_page(page*8,rows,8,&total,false,&generation)&&
+            total<=fmo::kContactStorageCapacity;
+#endif
+        if(!available){
+            auto book=std::make_unique<fmo::ContactBook>();
+            const auto loaded=fmo::load_contact_book(book.get());
+            if(loaded!=fmo::BookLoad::Unavailable){
+#if defined(ESP_PLATFORM) || defined(FMO_BOOK_FLASH)
+                available=fmo::flash_book_page(page*8,rows,8,&total,false,&generation);
+#endif
+                if(!available){
+                    // Missing selector: read the bounded legacy source. A
+                    // corrupt selected book was already rejected by load.
+                    book->flash_backed=false;
+                    available=fmo::contact_book_page(*book,page*8,rows,8,&total,true);
+                }
+            }
+        }
+    }
+    cJSON_AddBoolToObject(j.get(),"contacts_available",available);
+    cJSON_AddNumberToObject(j.get(),"contacts_generation",generation);
+    cJSON_AddNumberToObject(j.get(),"contacts_pending",fmo::pending_contact_count());
+#if defined(ESP_PLATFORM) || defined(FMO_BOOK_FLASH)
+    cJSON_AddNumberToObject(j.get(),"contacts_capacity",fmo::kContactStorageCapacity);
+#else
     cJSON_AddNumberToObject(j.get(),"contacts_capacity",fmo::ContactBook::capacity);
-    cJSON_AddNumberToObject(j.get(),"total",loaded==fmo::BookLoad::Ready?book->count:0);
+#endif
+    cJSON_AddNumberToObject(j.get(),"total",available?total:0);
     auto *contacts=cJSON_AddArrayToObject(j.get(),"contacts");
-    if(loaded==fmo::BookLoad::Ready)for(unsigned i=page*8;i<book->count&&i<(page+1)*8;++i){const auto &c=book->contacts[i];auto *v=cJSON_CreateObject();cJSON_AddItemToArray(contacts,v);
+    if(available)for(unsigned i=0;i<8&&page*8+i<total;++i){const auto &c=rows[i];auto *v=cJSON_CreateObject();cJSON_AddItemToArray(contacts,v);
         cJSON_AddStringToObject(v,"callsign",c.callsign);cJSON_AddNumberToObject(v,"uid",c.uid);cJSON_AddNumberToObject(v,"relay_uid",c.relay_uid);
         cJSON_AddNumberToObject(v,"first_seen",c.first_seen);cJSON_AddNumberToObject(v,"last_seen",c.last_seen);cJSON_AddNumberToObject(v,"receptions",c.receptions);
-        const char *sty=has_psty?psty->find(c.callsign):nullptr;
+        const char *sty=psty&&(has_psty||psty->count)?psty->find(c.callsign):nullptr;
+#ifdef ESP_PLATFORM
+        fmo::PeerStampEntry cloud_style;bool found=false;
+        if(!sty&&fmo::cloud_style_find(fmo::contact_bare_call(c.callsign),&cloud_style,&found)==fmo::CloudLoad::Ready&&found)
+            sty=cloud_style.style_id;
+#endif
         cJSON_AddStringToObject(v,"stamp_style",sty?sty:fmo::stamp_builtin_id(fmo::stamp_fallback_index(c.callsign)));
     }
     return send(r,j.get());
@@ -404,8 +485,22 @@ esp_err_t restore_contacts(httpd_req_t *r,const cJSON *request){
        cJSON_GetArraySize(entries)>static_cast<int>(fmo::ContactBook::capacity))return fail(r,"抄收备份格式无效");
     std::unique_ptr<fmo::ContactBook> book(new(std::nothrow) fmo::ContactBook);
     if(!book||fmo::load_contact_book(book.get())==fmo::BookLoad::Unavailable)return fail(r,"现有抄收册暂不可读");
+#if defined(ESP_PLATFORM) || defined(FMO_BOOK_FLASH)
+    std::unique_ptr<fmo::ContactBook> additions(new(std::nothrow) fmo::ContactBook);
+    if(!additions)return fail(r,"抄收备份导入内存不足");
+    additions->flash_backed=true;
+    auto &working=*additions;
+#else
+    auto &working=*book;
+#endif
     std::unique_ptr<fmo::PeerStamps> styles(new(std::nothrow) fmo::PeerStamps);
     const bool styles_available=styles&&fmo::load_peer_stamps(styles.get())!=fmo::StampLoad::Unavailable;
+    std::unique_ptr<fmo::PeerStamps> style_updates(new(std::nothrow) fmo::PeerStamps);
+#if defined(ESP_PLATFORM) || defined(FMO_KEYED_FLASH)
+    auto *style_working=style_updates.get();
+#else
+    auto *style_working=styles.get();
+#endif
     auto number=[](const cJSON *entry,const char *key,uint32_t &out){
         const auto *value=cJSON_GetObjectItemCaseSensitive(entry,key);
         if(!cJSON_IsNumber(value)||!(value->valuedouble>=0&&value->valuedouble<=UINT32_MAX))return false;
@@ -418,7 +513,7 @@ esp_err_t restore_contacts(httpd_req_t *r,const cJSON *request){
         fmo::Contact c;
         const char *call=field(entry,"callsign");
         if(!call||strnlen(call,13)<2||strnlen(call,13)>12||
-           !number(entry,"uid",c.uid)||!c.uid||!number(entry,"relay_uid",c.relay_uid)||!c.relay_uid||
+           !number(entry,"uid",c.uid)||!number(entry,"relay_uid",c.relay_uid)||bool(c.uid)!=bool(c.relay_uid)||
            !number(entry,"first_seen",c.first_seen)||c.first_seen<1700000000||
            !number(entry,"last_seen",c.last_seen)||c.last_seen<c.first_seen||
            !number(entry,"receptions",c.receptions)||!c.receptions)return fail(r,"抄收记录字段无效");
@@ -428,23 +523,33 @@ esp_err_t restore_contacts(httpd_req_t *r,const cJSON *request){
         const char *style=field(entry,"stamp_style");
         if(style_field&&!fmo::stamp_style_valid(style))return fail(r,"印章样式编号无效");
         // Older exports carry the UTC receipt time, but no replay cursor.
-        c.last_stream=c.last_seen*1000u;
+        c.last_stream=c.uid?c.last_seen*1000u:0;
         std::strcpy(c.callsign,call);
         unsigned slot=0;
-        while(slot<book->count&&(book->contacts[slot].uid!=c.uid||std::strcmp(book->contacts[slot].callsign,c.callsign)))++slot;
-        const bool retained=slot<book->count||book->count<fmo::ContactBook::capacity;
-        if(slot<book->count||!retained)++skipped;
-        else {book->contacts[book->count++]=c;++added;}
+        while(slot<working.count&&(working.contacts[slot].uid!=c.uid||std::strcmp(working.contacts[slot].callsign,c.callsign)))++slot;
+        bool exists=slot<working.count;
+#if defined(ESP_PLATFORM) || defined(FMO_BOOK_FLASH)
+        for(unsigned i=0;i<book->count&&!exists;++i)exists=fmo::contact_same(book->contacts[i],c);
+        if(!exists){
+            fmo::Contact previous;bool found=false;
+            if(!fmo::flash_book_find(c.uid,c.callsign,&previous,&found))return fail(r,"现有抄收册暂不可读");
+            exists=found;
+        }
+#endif
+        const bool retained=exists||working.count<fmo::ContactBook::capacity;
+        if(exists||!retained)++skipped;
+        else {working.contacts[working.count++]=c;++added;}
         if(style){
-            if(retained&&styles_available&&styles->count<fmo::PeerStamps::capacity&&
-               !styles->find(call)&&styles->remember(call,style))++styles_added;
+            if(retained&&styles_available&&style_working&&
+               style_working->count<fmo::PeerStamps::capacity&&
+               !styles->find(call)&&!style_working->find(call)&&style_working->remember(call,style))++styles_added;
             else ++styles_skipped;
         }
     }
     Json result(cJSON_CreateObject(),cJSON_Delete);
     if(!result)return fail(r,"抄收备份导入内存不足");
-    if(added&&!fmo::save_contact_book(*book))return fail(r,"抄收备份保存失败");
-    const bool styles_saved=!styles_added||fmo::save_peer_stamps(*styles);
+    if(added&&!fmo::save_contact_book(working))return fail(r,"抄收备份保存失败");
+    const bool styles_saved=!styles_added||fmo::save_peer_stamps(*style_working);
     if(!styles_saved){styles_skipped+=styles_added;styles_added=0;}
     cJSON_AddNumberToObject(result.get(),"added",added);
     cJSON_AddNumberToObject(result.get(),"skipped",skipped);
@@ -453,18 +558,476 @@ esp_err_t restore_contacts(httpd_req_t *r,const cJSON *request){
     cJSON_AddBoolToObject(result.get(),"styles_saved",styles_saved);
     return send(r,result.get());
 }
+#ifdef ESP_PLATFORM
+const char *cloud_request(const char *url,const char *body,std::string *response,size_t limit,int *http_status=nullptr,fmo::CloudSpool *spool=nullptr,FILE *upload=nullptr,size_t upload_size=0,void *sink=nullptr,bool (*write)(void *,const char *,size_t)=nullptr){
+    response->clear();
+    if(http_status)*http_status=0;
+    esp_http_client_config_t cfg{};cfg.url=url;cfg.method=(body||upload)?HTTP_METHOD_POST:HTTP_METHOD_GET;
+    cfg.crt_bundle_attach=esp_crt_bundle_attach;cfg.disable_auto_redirect=true;
+    cfg.timeout_ms=5000;cfg.buffer_size=512;cfg.buffer_size_tx=512;
+    auto c=esp_http_client_init(&cfg);if(!c)return "云服务连接内存不足";
+    struct Close {esp_http_client_handle_t c;~Close(){esp_http_client_cleanup(c);}} close{c};
+    if(body||upload)esp_http_client_set_header(c,"Content-Type","application/json");
+    const size_t size=body?std::strlen(body):upload_size;const int64_t deadline=esp_timer_get_time()+20000000;
+    if(upload&&std::fseek(upload,0,SEEK_SET))return "云备份文件不可读";
+    if(esp_http_client_open(c,size)!=ESP_OK)return "云服务连接失败";
+    for(size_t p=0;p<size;){
+        if(esp_timer_get_time()>=deadline)return "云服务上传超时";
+        char chunk[512];const char *data=body?body+p:chunk;
+        const size_t amount=std::min<size_t>(512,size-p);
+        if(upload&&std::fread(chunk,1,amount,upload)!=amount)return "云备份文件读取失败";
+        for(size_t at=0;at<amount;){
+            if(esp_timer_get_time()>=deadline)return "云服务上传超时";
+            const int n=esp_http_client_write(c,data+at,amount-at);
+            if(n<=0)return "云服务上传中断";
+            at+=n;
+        }
+        p+=amount;
+    }
+    const auto length=esp_http_client_fetch_headers(c);
+    const int code=esp_http_client_get_status_code(c);
+    if(http_status)*http_status=code;
+    if(length<0||code!=200)return "云服务拒绝请求或暂不可用";
+    if(static_cast<uint64_t>(length)>limit)return "云服务响应超过上限";
+    char chunk[512];size_t received=0;
+    for(;;){
+        if(esp_timer_get_time()>=deadline)return "云服务下载超时";
+        const int n=esp_http_client_read(c,chunk,sizeof(chunk));if(n<0)return "云服务读取失败";
+        if(!n)return esp_http_client_is_complete_data_received(c)?nullptr:"云服务响应不完整";
+        if(received+n>limit)return "云服务响应超过上限";
+        received+=n;
+        if(write){if(!write(sink,chunk,n))return "网页下载中断";}
+        else if(spool){if(!spool->feed(chunk,n))return "云端备份记录或存储无效";}
+        else response->append(chunk,n);
+    }
 }
-bool fmo_http_busy(){return busy.load();}
+#ifndef FMO_CLOUD_JSON_BASE
+#define FMO_CLOUD_JSON_BASE "/storage"
+#endif
+struct CloudSnapshot {
+    FILE *file=nullptr;
+    bool mounted=false;
+    unsigned qso=0,styles=0;
+    size_t size=0;
+    uint32_t crc=0xffffffffu;
+    static constexpr const char *path=FMO_CLOUD_JSON_BASE "/fmo-cloud-json.tmp";
+    ~CloudSnapshot(){
+        if(file)std::fclose(file);
+        if(mounted){std::remove(path);fmo_storage_release();}
+    }
+    static void crc_add(uint32_t &value,const char *p,size_t n){
+        while(n--){value^=uint8_t(*p++);for(unsigned i=0;i<8;++i)value=(value>>1)^(0xedb88320u&(0u-(value&1)));}
+    }
+    bool append(const char *p){
+        const auto n=std::strlen(p);if(std::fwrite(p,1,n,file)!=n)return false;
+        size+=n;crc_add(crc,p,n);return true;
+    }
+    static bool qrow(void *p,const fmo::CloudQso &q){
+        auto &out=*static_cast<CloudSnapshot *>(p);char row[160];
+        std::snprintf(row,sizeof(row),"%s{\"c\":\"%.12s\",\"f\":%lu,\"l\":%lu,\"n\":%lu}",
+            out.qso?",":"",q.callsign,(unsigned long)q.first,(unsigned long)q.last,(unsigned long)q.count);
+        if(!out.append(row))return false;
+        ++out.qso;return true;
+    }
+    static bool srow(void *p,const fmo::PeerStampEntry &s){
+        auto &out=*static_cast<CloudSnapshot *>(p);char row[80];
+        std::snprintf(row,sizeof(row),"%s{\"c\":\"%.12s\",\"id\":\"%.7s\"}",out.styles?",":"",s.callsign,s.style_id);
+        if(!out.append(row))return false;
+        ++out.styles;return true;
+    }
+    uint32_t fingerprint(const std::string &url)const{
+        auto value=crc;crc_add(value,url.data(),url.size());return ~value;
+    }
+    bool verify(){
+        if(std::fseek(file,0,SEEK_SET))return false;
+        uint32_t value=0xffffffffu;size_t read=0;char chunk[512];
+        for(;;){
+            const auto n=std::fread(chunk,1,sizeof(chunk),file);
+            if(!n)break;
+            read+=n;crc_add(value,chunk,n);
+        }
+        return std::feof(file)&&!std::ferror(file)&&read==size&&value==crc&&
+            !std::fseek(file,0,SEEK_SET);
+    }
+};
+bool cloud_snapshot(CloudSnapshot *out,const char *what=nullptr,const char *call=nullptr,const char *pk=nullptr){
+    // Busy/Operation protects the selector across staging and JSON visits.
+    {fmo::CloudSpool spool;if(!spool.ready()||!spool.commit())return false;}
+    if(what&&std::strcmp(what,"qso")&&std::strcmp(what,"style"))return false;
+    if(call&&*call&&!fmo::cloud_call_valid(call))return false;
+    out->mounted=fmo_storage_acquire(true)==ESP_OK;if(!out->mounted)return false;
+    out->file=std::fopen(CloudSnapshot::path,"w+b");if(!out->file)return false;
+    char row[160];
+    if(what){
+        std::snprintf(row,sizeof(row),"{\"ok\":true,\"v\":1,\"call\":\"%s\",\"%s\":[",call?call:"",what);
+        if(!out->append(row))return false;
+    }else if(!out->append("{\"v\":1,\"qso\":["))return false;
+    auto rows=[&](bool style){
+        unsigned total=0;
+        const auto loaded=style?fmo::cloud_style_visit(out,CloudSnapshot::srow,&total):
+            fmo::cloud_qso_visit(out,CloudSnapshot::qrow,&total);
+        return loaded==fmo::CloudLoad::Ready&&total==(style?out->styles:out->qso);
+    };
+    if(what){if(!rows(!std::strcmp(what,"style")))return false;}
+    else if(!rows(false)||!out->append("],\"style\":[")||!rows(true))return false;
+    if(!out->append("]"))return false;
+    if(pk&&(!out->append(",\"pk\":\"")||!out->append(pk)||!out->append("\"")))return false;
+    return out->append("}")&&!std::fflush(out->file)&&!fsync(fileno(out->file))&&out->verify();
+}
+struct RestoreState {
+    bool active=false,failed=false;
+    unsigned total_q=0,total_s=0,done_q=0,done_s=0,skip=0;
+    int status=0; // Original /api/restore/status reports the upstream HTTP code.
+    std::string message="idle";
+};
+std::mutex restore_mutex;
+std::unique_ptr<RestoreState> restore_state;
+void restore_phase(const char *text){
+    std::lock_guard<std::mutex> lock(restore_mutex);
+    restore_state->message=text;
+}
+esp_err_t restore_status(httpd_req_t *r){
+    Json j(cJSON_CreateObject(),cJSON_Delete);
+    if(!j)return fail(r,"恢复状态内存不足");
+    {
+        std::lock_guard<std::mutex> lock(restore_mutex);
+        const RestoreState idle;
+        const auto &s=restore_state?*restore_state:idle;
+        cJSON_AddBoolToObject(j.get(),"ok",!s.failed);
+        cJSON_AddBoolToObject(j.get(),"busy",s.active);
+        cJSON_AddNumberToObject(j.get(),"total_q",s.total_q);
+        cJSON_AddNumberToObject(j.get(),"total_s",s.total_s);
+        cJSON_AddNumberToObject(j.get(),"done_q",s.done_q);
+        cJSON_AddNumberToObject(j.get(),"done_s",s.done_s);
+        cJSON_AddNumberToObject(j.get(),"skip",s.skip);
+        cJSON_AddNumberToObject(j.get(),"status",s.status);
+        cJSON_AddStringToObject(j.get(),"message",s.message.c_str());
+    }
+    return send(r,j.get());
+}
+const char *cloud_restore_url(std::string *url,std::string *error){
+    std::string pk;fmo::Credential identity;
+    fmo::public_identity(&pk,&identity,error);
+    if(pk.empty())return error->empty()?"设备身份不可读":error->c_str();
+    char call[13]{};if(!fmo::load_callsign(call)||!fmo::cloud_call_valid(call))return "请先设置呼号";
+    uint8_t key[32];size_t key_size=0;if(!fmo::unbase64(pk.c_str(),key,sizeof(key),&key_size)||key_size!=32)return "设备公钥编码无效";
+    std::string encoded;const char hex[]="0123456789abcdef";
+    for(unsigned char c:key){encoded+=hex[c>>4];encoded+=hex[c&15];}
+    *url="https://fmo.simy.live/stamp/restore?call=";*url+=call;*url+="&pk=";*url+=encoded;
+    return nullptr;
+}
+esp_err_t cloud_export(httpd_req_t *r){
+    std::string url,error,response;
+    if(const char *failure=cloud_restore_url(&url,&error))return fail(r,failure);
+    struct Sink {httpd_req_t *request;bool started=false;} sink{r};
+    httpd_resp_set_type(r,"text/plain; charset=utf-8");
+    httpd_resp_set_hdr(r,"Cache-Control","no-store");
+    const char *failure=cloud_request(url.c_str(),nullptr,&response,97u*(2u*fmo::kKeyedCapacity+1u),
+        nullptr,nullptr,nullptr,0,&sink,[](void *ctx,const char *p,size_t n){
+            auto &s=*static_cast<Sink *>(ctx);s.started=true;
+            return httpd_resp_send_chunk(s.request,p,n)==ESP_OK;
+        });
+    if(failure)return sink.started?ESP_FAIL:fail(r,failure);
+    return httpd_resp_send_chunk(r,nullptr,0);
+}
+const char *cloud_restore_run(std::string *error){
+    restore_phase("校验身份");
+    std::string url;
+    if(const char *failure=cloud_restore_url(&url,error))return failure;
+    fmo::CloudSpool incoming;
+    if(!incoming.ready())return "恢复临时存储不可用";
+    std::string response;
+    restore_phase("下载备份");
+    int http_status=0;
+    const char *download_error=cloud_request(url.c_str(),nullptr,&response,
+        97u*(2u*fmo::kKeyedCapacity+1u),&http_status,&incoming);
+    {
+        std::lock_guard<std::mutex> lock(restore_mutex);
+        restore_state->status=http_status;
+    }
+    if(download_error)return download_error;
+    restore_phase("校验备份");
+    if(!incoming.finish_input())return "云端备份不完整或记录无效";
+    {
+        std::lock_guard<std::mutex> lock(restore_mutex);
+        restore_state->total_q=incoming.qso_count();restore_state->total_s=incoming.style_count();
+        restore_state->message="合并并保存";
+    }
+    if(!incoming.commit())return "云备份合并保存失败，容量、重复记录或存储校验未通过";
+    {
+        std::lock_guard<std::mutex> lock(restore_mutex);
+        restore_state->done_q=incoming.retained_qso_count();
+        restore_state->done_s=incoming.retained_style_count();
+        restore_state->skip=incoming.qso_count()-restore_state->done_q+incoming.style_count()-restore_state->done_s;
+    }
+    return nullptr;
+}
+void restore_worker(void *){
+    {
+        Operation op;
+        std::string error;
+        const char *failure=!op.ready?"正在通联，请待频道空闲后重试":
+            !WifiManager::GetInstance().HasStationIp()?"Wi-Fi未连接":
+            heap_caps_get_free_size(MALLOC_CAP_8BIT)<65536u||
+            heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<28672u?"恢复内存不足":
+            cloud_restore_run(&error);
+        {
+            std::lock_guard<std::mutex> lock(restore_mutex);
+            restore_state->failed=failure!=nullptr;
+            restore_state->message=failure?failure:"done";
+            restore_state->active=false;
+        }
+    }
+    // The request transferred its Busy lease; release only after the
+    // foreground operation has resumed and all snapshot/TLS buffers are gone.
+    busy=false;
+    --maintenance_active;
+    vTaskDelete(nullptr);
+}
+esp_err_t start_restore(httpd_req_t *r,Busy &scope){
+    std::unique_lock<std::mutex> lock(restore_mutex);
+    if(heap_caps_get_free_size(MALLOC_CAP_8BIT)<32768u||
+       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<8192u)return fail(r,"恢复内存不足");
+    if(!restore_state)restore_state.reset(new(std::nothrow) RestoreState);
+    if(!restore_state)return fail(r,"恢复内存不足");
+    *restore_state={};restore_state->active=true;restore_state->message="queued";
+    ++maintenance_active;
+    if(xTaskCreate(restore_worker,"fmo_restore",6144,nullptr,2,nullptr)!=pdPASS){
+        --maintenance_active;
+        restore_state->active=false;restore_state->failed=true;restore_state->message="恢复任务创建失败";
+        return fail(r,"恢复任务创建失败");
+    }
+    scope.acquired=false;
+    lock.unlock();
+    return restore_status(r);
+}
+esp_err_t cloud_action(httpd_req_t *r){
+    std::string pk,error;fmo::Credential identity;
+    fmo::public_identity(&pk,&identity,&error);
+    if(pk.empty())return fail(r,error.c_str());
+    char call[13]{};if(!fmo::load_callsign(call)||!fmo::cloud_call_valid(call))return fail(r,"请先设置呼号");
+    uint8_t key[32];size_t key_size=0;if(!fmo::unbase64(pk.c_str(),key,sizeof(key),&key_size)||key_size!=32)return fail(r,"设备公钥编码无效");
+    std::string url="https://fmo.simy.live/stamp/backup?call=";url+=call;url+="&pk=";
+    const char hex[]="0123456789abcdef";
+    for(auto c:key){url+=hex[c>>4];url+=hex[c&15];}
+    CloudSnapshot archive;
+    if(!cloud_snapshot(&archive))return fail(r,"现有章册不可读或临时存储不足");
+    std::string response;
+    if(const char *e=cloud_request(url.c_str(),nullptr,&response,4096,nullptr,nullptr,archive.file,archive.size))return fail(r,e);
+    Json j(cJSON_CreateObject(),cJSON_Delete);cJSON_AddBoolToObject(j.get(),"ok",true);cJSON_AddNumberToObject(j.get(),"qso",archive.qso);cJSON_AddNumberToObject(j.get(),"style",archive.styles);return send(r,j.get());
+}
+#endif
+}
+bool fmo_http_busy(){return busy.load()||maintenance_active.load()!=0;}
+#ifdef ESP_PLATFORM
+void fmo_http_foreground(bool active){operation.active(active);}
+bool fmo_http_pause_requested(){return operation.requested();}
+void fmo_http_paused(bool value){operation.parked(value);}
+unsigned fmo_http_revision(){return operation.revision();}
+void fmo_http_refresh_guest_secret(){
+    static std::atomic<int64_t> next_refresh{0};
+    const int64_t now=esp_timer_get_time();
+    int64_t expected=next_refresh.load();
+    if(now<expected||!WifiManager::GetInstance().HasStationIp()||
+       heap_caps_get_free_size(MALLOC_CAP_8BIT)<65536||
+       !next_refresh.compare_exchange_strong(expected,now+60000000))return;
+    esp_http_client_config_t config{};
+    config.url="https://fmo.simy.live/fw/notice.txt";config.crt_bundle_attach=esp_crt_bundle_attach;
+    config.timeout_ms=3000;config.buffer_size=512;config.buffer_size_tx=512;config.disable_auto_redirect=true;
+    auto client=esp_http_client_init(&config);if(!client)return;
+    struct Close {esp_http_client_handle_t c;~Close(){esp_http_client_cleanup(c);}} close{client};
+    if(esp_http_client_open(client,0)!=ESP_OK||esp_http_client_fetch_headers(client)<0||
+       esp_http_client_get_status_code(client)!=200)return;
+    std::unique_ptr<char[]> text(new(std::nothrow) char[4097]);if(!text)return;
+    size_t used=0;
+    while(used<4097&&esp_timer_get_time()-now<6000000){
+        const int n=esp_http_client_read(client,text.get()+used,4097-used);
+        if(n<0)return;
+        if(!n)break;
+        used+=n;
+    }
+    if(used>4096||!esp_http_client_is_complete_data_received(client))return;
+    if(fmo::guest_secret_from_notice(text.get(),used))next_refresh=esp_timer_get_time()+3600000000LL;
+}
+#endif
+// The host system-state hook only schedules; TLS and crypto never run on its
+// small monitoring stack. Busy serializes this job with phone writes.
+#ifdef ESP_PLATFORM
+namespace {
+std::mutex crl_schedule_mutex;
+fmo::RefreshSchedule crl_schedule;
+bool crl_task_active=false;
+void automatic_crls(void *){
+    bool success=false;
+    {
+        Busy scope;
+        if(scope.acquired&&WifiManager::GetInstance().HasStationIp()&&fmo_clock_valid()){
+            std::string pub,error;fmo::Credential identity;
+            if(fmo::public_identity(&pub,&identity,&error)){
+                const char *failure=nullptr;auto report=crl_report(identity,&failure,true);
+                if(report){
+                    const auto *root=cJSON_GetObjectItemCaseSensitive(report.get(),"root");
+                    const auto *user=cJSON_GetObjectItemCaseSensitive(report.get(),"user");
+                    success=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root,"saved"))&&
+                            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(user,"saved"));
+                }
+                if(failure)ESP_LOGW("fmo_http","Automatic CRL refresh: %s",failure);
+            }else{
+                // Guests have no signed identity and no CRL chain.
+                success=true;
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(crl_schedule_mutex);
+        crl_schedule.finish(esp_timer_get_time(),success);crl_task_active=false;
+    }
+    --maintenance_active;
+    vTaskDelete(nullptr);
+}
+}
+void fmo_http_poll_crls(bool wifi_connected){
+    if(!wifi_connected||!fmo_clock_valid()||busy.load())return;
+    std::unique_lock<std::mutex> lock(crl_schedule_mutex,std::try_to_lock);
+    const auto now=esp_timer_get_time();
+    if(!lock.owns_lock()||crl_task_active||!crl_schedule.due(now))return;
+    if(heap_caps_get_free_size(MALLOC_CAP_8BIT)<65536u||
+       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<28672u){
+        crl_schedule.defer(now);return;
+    }
+    crl_task_active=true;
+    ++maintenance_active;
+    if(xTaskCreate(automatic_crls,"fmo_crl",6144,nullptr,2,nullptr)!=pdPASS){
+        --maintenance_active;
+        crl_task_active=false;crl_schedule.defer(now);
+    }
+}
+namespace {
+std::mutex sync_mutex;
+fmo::SyncSchedule sync_schedule;
+bool sync_task_active=false;
+int64_t local_retry_next=0;
+int64_t gallery_next=0;
+unsigned gallery_cursor=0;
+uint32_t backup_crc=0;
+bool backup_known=false;
+bool automatic_backup(std::string *error){
+    std::string pk;fmo::Credential identity;
+    fmo::public_identity(&pk,&identity,error);
+    char call[13]{};uint8_t key[32];size_t size=0;
+    if(pk.empty()||!fmo::load_callsign(call)||!fmo::cloud_call_valid(call)||
+       !fmo::unbase64(pk.c_str(),key,32,&size)||size!=32)return false;
+    CloudSnapshot archive;
+    if(!cloud_snapshot(&archive))return false;
+    std::string url="https://fmo.simy.live/stamp/backup?call=";url+=call;url+="&pk=";
+    const char hex[]="0123456789abcdef";
+    for(auto c:key){url+=hex[c>>4];url+=hex[c&15];}
+    // Include destination identity: switching calls must never skip its backup.
+    const auto crc=archive.fingerprint(url);
+    if(backup_known&&backup_crc==crc)return true;
+    std::string response;
+    if(const char *e=cloud_request(url.c_str(),nullptr,&response,4096,nullptr,nullptr,archive.file,archive.size)){*error=e;return false;}
+    backup_crc=crc;backup_known=true;return true;
+}
+void automatic_sync(void *){
+    bool success=false,more=false;unsigned generation;
+    {std::lock_guard<std::mutex> lock(sync_mutex);generation=sync_schedule.generation();}
+    {
+        Busy scope;
+        if(scope.acquired){
+            Operation op;
+            if(op.ready){
+                success=fmo::retry_contact_book();
+                if(success)success=fmo::sync_cloud_contact_book();
+                if(!success)ESP_LOGW("fmo_http","Local history maintenance pending");
+            }
+            if(op.ready&&fmo::auto_sync_enabled()&&WifiManager::GetInstance().HasStationIp()&&fmo_clock_valid()&&
+               heap_caps_get_free_size(MALLOC_CAP_8BIT)>=65536&&
+               heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)>=28672){
+                std::string error;
+                success=automatic_backup(&error);
+                char call[13]{};
+                if(success&&esp_timer_get_time()>=gallery_next){
+                    success=fmo::load_callsign(call)&&fmo::gallery_sync(call,&error);
+                    if(success){gallery_next=esp_timer_get_time()+3600000000LL;gallery_cursor=0;}
+                }
+                if(success&&fmo::auto_sync_enabled()&&WifiManager::GetInstance().HasStationIp())
+                    success=fmo::gallery_prefetch(&gallery_cursor,&more,&error);
+                if(!success&&!error.empty())ESP_LOGW("fmo_http","Automatic sync: %s",error.c_str());
+            }
+        }
+    }
+    {std::lock_guard<std::mutex> lock(sync_mutex);
+     sync_schedule.finish(esp_timer_get_time(),generation,success,more);sync_task_active=false;}
+    --maintenance_active;
+    vTaskDelete(nullptr);
+}
+}
+void fmo_http_sync_changed(){
+    std::lock_guard<std::mutex> lock(sync_mutex);
+    sync_schedule.changed(esp_timer_get_time());
+}
+void fmo_http_poll_sync(bool wifi_connected,bool idle){
+    if(!idle||busy.load())return;
+    std::unique_lock<std::mutex> lock(sync_mutex,std::try_to_lock);
+    const auto now=esp_timer_get_time();
+    if(!lock.owns_lock()||sync_task_active)return;
+    const bool local=(fmo::pending_contact_count()||fmo::cloud_contact_sync_pending())&&now>=local_retry_next;
+    if(!local){
+        if(!wifi_connected||!fmo_clock_valid()||!sync_schedule.due(now))return;
+        if(!fmo::auto_sync_enabled()){sync_schedule.defer(now);return;}
+    }
+    // Foreground can park and release its reloadable buffers. Background
+    // maintenance must fit alongside the host application without preemption.
+    if(heap_caps_get_free_size(MALLOC_CAP_8BIT)<(operation.active()?32768u:73728u)||
+       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<16384u){
+        sync_schedule.defer(now);return;
+    }
+    sync_task_active=true;
+    local_retry_next=now+60000000;
+    ++maintenance_active;
+    if(xTaskCreate(automatic_sync,"fmo_sync",6144,nullptr,2,nullptr)!=pdPASS){
+        --maintenance_active;
+        sync_task_active=false;sync_schedule.defer(now);
+    }
+}
+#endif
 esp_err_t fmo_http_settings(httpd_req_t *r){
     if(r->method==HTTP_GET){
         char query[256]{},page[4]{};
+#ifdef ESP_PLATFORM
+        if(httpd_req_get_url_query_str(r,query,sizeof(query))==ESP_OK&&httpd_query_key_value(query,"cloud_export",page,sizeof(page))==ESP_OK){
+            Busy scope;
+            if(!scope.acquired)return fail(r,"FMO后台任务进行中，请稍后重试");
+            Operation op;
+            if(!op.ready)return fail(r,"正在通联，请待频道空闲后重试");
+            if(!WifiManager::GetInstance().HasStationIp())return fail(r,"Wi-Fi未连接");
+            return cloud_export(r);
+        }
+        if(httpd_req_get_url_query_str(r,query,sizeof(query))==ESP_OK&&httpd_query_key_value(query,"restore",page,sizeof(page))==ESP_OK)
+            return restore_status(r);
+        if(httpd_req_get_url_query_str(r,query,sizeof(query))==ESP_OK&&httpd_query_key_value(query,"gallery",page,sizeof(page))==ESP_OK){
+            auto list=std::make_unique<fmo::GalleryList>();Json j(cJSON_CreateObject(),cJSON_Delete);
+            const bool known=list&&fmo::gallery_load_list(list.get());cJSON_AddBoolToObject(j.get(),"known",known);
+            auto *entries=cJSON_AddArrayToObject(j.get(),"entries");
+            if(known)for(unsigned i=0;i<list->count;++i){const auto &e=list->entries[i];auto *v=cJSON_CreateObject();cJSON_AddItemToArray(entries,v);cJSON_AddStringToObject(v,"id",e.id);cJSON_AddNumberToObject(v,"revision",e.revision);cJSON_AddBoolToObject(v,"mine",e.mine);cJSON_AddBoolToObject(v,"public",e.pub);cJSON_AddBoolToObject(v,"ever",e.ever);}
+            return send(r,j.get());
+        }
+#endif
         if(httpd_req_get_url_query_str(r,query,sizeof(query))==ESP_OK&&httpd_query_key_value(query,"book",page,sizeof(page))==ESP_OK){
-            if(page[0]<'0'||page[0]>'7'||page[1])return fail(r,"抄收册页码无效");
-            return contact_status(r,page[0]-'0');
+            unsigned number=0;
+            if(!page[0])return fail(r,"抄收册页码无效");
+            for(const char *p=page;*p;++p){
+                if(*p<'0'||*p>'9')return fail(r,"抄收册页码无效");
+                number=number*10+unsigned(*p-'0');
+            }
+            if(number>fmo::kContactStorageCapacity/8)return fail(r,"抄收册页码无效");
+            return contact_status(r,number);
         }
         return status(r);
     }
     Busy scope;
+    if(!scope.acquired)return fail(r,"FMO后台任务进行中，请稍后重试");
     if(r->content_len<=0||r->content_len>18000)return fail(r,"FMO配置数据过大");
     std::vector<char> body(r->content_len+1,0);size_t at=0;
     while(at<static_cast<size_t>(r->content_len)){int n=httpd_req_recv(r,body.data()+at,r->content_len-at);if(n<=0)return fail(r,"FMO配置接收中断");at+=n;}
@@ -473,12 +1036,52 @@ esp_err_t fmo_http_settings(httpd_req_t *r){
     for(size_t i=0;i<at;++i){char c=body[i];if(quoted){if(escaped)escaped=false;else if(c=='\\')escaped=true;else if(c=='"')quoted=false;}else if(c=='"')quoted=true;else if(c=='{'||c=='['){if(++depth>16)return fail(r,"FMO配置嵌套过深");}else if(c=='}'||c==']'){if(!depth)return fail(r,"FMO配置格式无效");--depth;}}
     Json j(cJSON_Parse(body.data()),cJSON_Delete);const char *action=field(j.get(),"action");std::string error;
     if(!action)return fail(r,"FMO操作无效");
+#ifdef ESP_PLATFORM
+    if(!std::strcmp(action,"cloud_restore")){
+        fmo_http_sync_changed();
+        return start_restore(r,scope);
+    }
+    const bool light=!std::strcmp(action,"sentinel")||!std::strcmp(action,"sentinel_wake")||
+                     !std::strcmp(action,"auto_sync")||
+                     !std::strcmp(action,"compat")||!std::strcmp(action,"aprs")||
+                     !std::strcmp(action,"stamp")||!std::strcmp(action,"beep");
+    Operation op(!light);
+    if(!op.ready)return fail(r,"正在通联，请待频道空闲后重试");
+    fmo_http_sync_changed();
+    if(!std::strcmp(action,"cloud_backup"))return cloud_action(r);
+    if(!std::strcmp(action,"gallery_sync")){
+        char call[13]{};if(!fmo::load_callsign(call)||!fmo::gallery_sync(call,&error))return fail(r,error.empty()?"请先设置呼号":error.c_str());
+        Json result(cJSON_CreateObject(),cJSON_Delete);cJSON_AddBoolToObject(result.get(),"ok",true);return send(r,result.get());
+    }
+    if(!std::strcmp(action,"gallery_pull")){
+        if(!fmo::gallery_pull(field(j.get(),"id"),&error))return fail(r,error.c_str());
+        Json result(cJSON_CreateObject(),cJSON_Delete);cJSON_AddBoolToObject(result.get(),"ok",true);return send(r,result.get());
+    }
+    if(!std::strcmp(action,"gallery_clear")){
+        if(!fmo::gallery_clear())return fail(r,"图鉴缓存清理失败");
+        Json result(cJSON_CreateObject(),cJSON_Delete);cJSON_AddBoolToObject(result.get(),"ok",true);return send(r,result.get());
+    }
+#endif
     if(!std::strcmp(action,"restore_contacts"))return restore_contacts(r,j.get());
+    if(!std::strcmp(action,"callsign")){
+        if(!fmo::save_callsign(field(j.get(),"callsign"),&error))return fail(r,error.c_str());
+        return status(r);
+    }
     if(!std::strcmp(action,"check_crl"))return refresh_crls(r);
     if(!std::strcmp(action,"sentinel")){
         const auto *be=cJSON_GetObjectItemCaseSensitive(j.get(),"boot_enabled");
         if(!cJSON_IsBool(be))return fail(r,"后台守听参数无效");
         if(!fmo::set_sentinel_boot_enabled(cJSON_IsTrue(be)))return fail(r,"后台守听设置保存失败");
+        return status(r);
+    }
+    if(!std::strcmp(action,"sentinel_wake")){
+        const auto *en=cJSON_GetObjectItemCaseSensitive(j.get(),"enabled");
+        if(!cJSON_IsBool(en)||!fmo::set_sentinel_wake_enabled(cJSON_IsTrue(en)))return fail(r,"守听亮屏设置保存失败");
+        return status(r);
+    }
+    if(!std::strcmp(action,"auto_sync")){
+        const auto *en=cJSON_GetObjectItemCaseSensitive(j.get(),"enabled");
+        if(!cJSON_IsBool(en)||!fmo::set_auto_sync_enabled(cJSON_IsTrue(en)))return fail(r,"自动同步设置保存失败");
         return status(r);
     }
     if(!std::strcmp(action,"compat")){
@@ -549,6 +1152,10 @@ esp_err_t fmo_http_settings(httpd_req_t *r){
 }
 esp_err_t fmo_http_ca(httpd_req_t *r){
     Busy scope;
+    if(!scope.acquired)return ca_fail(r,"FMO后台任务进行中，请稍后重试");
+#ifdef ESP_PLATFORM
+    Operation op;if(!op.ready)return ca_fail(r,"正在通联，请待频道空闲后重试");
+#endif
     // Includes the optional 10-second clock bootstrap. Individual network
     // calls time out after 12 seconds, within the phone's 90-second budget.
     const int64_t deadline=esp_timer_get_time()+70000000;
@@ -563,6 +1170,7 @@ esp_err_t fmo_http_ca(httpd_req_t *r){
     std::string url="https://fmo.simy.live/ca/";
     url+=apply?"apply":"status?pk="+pub;
     if(!apply&&credential.uid)url+="&fp="+fmo::base64url(credential.fingerprint,32);
+    if(!apply){char call[13]{};if(fmo::load_callsign(call))url+="&call="+std::string(call);}
     esp_http_client_config_t config{};config.url=url.c_str();config.method=apply?HTTP_METHOD_POST:HTTP_METHOD_GET;config.crt_bundle_attach=esp_crt_bundle_attach;config.timeout_ms=12000;config.buffer_size=512;config.buffer_size_tx=512;config.disable_auto_redirect=true;
     auto client=esp_http_client_init(&config);if(!client)return ca_fail(r,"签发连接内存不足，请稍后再试");
     struct Close {esp_http_client_handle_t c;~Close(){esp_http_client_cleanup(c);}} close{client};
@@ -604,6 +1212,10 @@ esp_err_t fmo_http_stamp(httpd_req_t *r){
         return send(r,j.get());
     }
     Busy scope;
+    if(!scope.acquired)return fail(r,"FMO后台任务进行中，请稍后重试");
+#ifdef ESP_PLATFORM
+    Operation op;if(!op.ready)return fail(r,"正在通联，请待频道空闲后重试");
+#endif
     if(r->method==HTTP_DELETE){
         fmo::StampConfig cfg{};
         if(!fmo::clear_custom_stamp_image(&cfg))return fail(r,"清除定制印章失败，原数据未确认改动");
@@ -640,6 +1252,10 @@ esp_err_t fmo_http_beep(httpd_req_t *r){
         return send(r,j.get());
     }
     Busy scope;
+    if(!scope.acquired)return fail(r,"FMO后台任务进行中，请稍后重试");
+#ifdef ESP_PLATFORM
+    Operation op;if(!op.ready)return fail(r,"正在通联，请待频道空闲后重试");
+#endif
     if(r->method==HTTP_DELETE){
         fmo::BeepConfig cfg{};
         if(!fmo::clear_custom_beep(&cfg))return fail(r,"清除自定义信令音失败，原数据未确认改动");
@@ -771,6 +1387,7 @@ extern const char fmo_setup_page_end[] asm("_binary_fmo_setup_html_gz_end");
 namespace {
 httpd_handle_t s_lan_server = nullptr;
 std::atomic<uint32_t> s_lan_token{0};
+bool s_lan_roll=false;
 
 bool lan_token_ok(httpd_req_t *req) {
     const uint32_t expected = s_lan_token.load(std::memory_order_acquire);
@@ -873,6 +1490,9 @@ esp_err_t auth_fmo_settings(httpd_req_t *req) {
              (int)err, (unsigned)uxTaskGetStackHighWaterMark(nullptr), (unsigned)esp_get_free_heap_size());
     return err;
 }
+esp_err_t auth_restore_status(httpd_req_t *req){
+    return token_ok_any(req)?restore_status(req):send_unauthorized(req);
+}
 esp_err_t auth_fmo_ca(httpd_req_t *req) {
     return token_ok_any(req) ? fmo_http_ca(req) : send_unauthorized(req);
 }
@@ -882,6 +1502,104 @@ esp_err_t auth_fmo_stamp(httpd_req_t *req) {
 esp_err_t auth_fmo_beep(httpd_req_t *req) {
     return token_ok_any(req) ? fmo_http_beep(req) : send_unauthorized(req);
 }
+esp_err_t handler_dump(httpd_req_t *req){
+    if(!token_ok_any(req))return send_unauthorized(req);
+    Busy scope;if(!scope.acquired)return fail(req,"设备正在处理另一项操作");
+    Operation op;if(!op.ready)return fail(req,"正在通联，请待频道空闲后重试");
+    char query[256]{},what[8]{},call[13]{};
+    if(httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK||
+       httpd_query_key_value(query,"what",what,sizeof(what))!=ESP_OK||
+       (std::strcmp(what,"qso")&&std::strcmp(what,"style")))return fail(req,"what 必须为 qso 或 style");
+    fmo::load_callsign(call);
+    std::string pk,error;fmo::Credential identity;uint8_t key[32];size_t n=0;
+    fmo::public_identity(&pk,&identity,&error);
+    std::string encoded;
+    if(!pk.empty()&&fmo::unbase64(pk.c_str(),key,sizeof(key),&n)&&n==32){
+        const char hex[]="0123456789abcdef";
+        for(unsigned char c:key){encoded+=hex[c>>4];encoded+=hex[c&15];}
+    }
+    CloudSnapshot archive;
+    if(!cloud_snapshot(&archive,what,call,encoded.empty()?nullptr:encoded.c_str()))return fail(req,"章册不可读或临时存储不足");
+    httpd_resp_set_type(req,"application/json");httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    char chunk[512];
+    for(size_t sent=0;sent<archive.size;){
+        const size_t amount=std::min(sizeof(chunk),archive.size-sent);
+        if(std::fread(chunk,1,amount,archive.file)!=amount)return ESP_FAIL;
+        const auto result=httpd_resp_send_chunk(req,chunk,amount);if(result!=ESP_OK)return result;
+        sent+=amount;
+    }
+    return httpd_resp_send_chunk(req,nullptr,0);
+}
+esp_err_t handler_admin_ticket(httpd_req_t *req){
+    if(!token_ok_any(req))return send_unauthorized(req);
+    Busy scope;if(!scope.acquired)return fail(req,"FMO后台任务进行中");
+    std::string pk,ticket,error;fmo::Credential identity;
+    const uint32_t now=time(nullptr);
+    if(fmo::public_identity(&pk,&identity,&error)&&fmo::revocation_state(identity,now)==fmo::RevocationState::Revoked)return fail(req,"设备证书已吊销");
+    if(!fmo::make_roll_ticket(now,&ticket,&error))return fail(req,error.c_str());
+    Json j(cJSON_CreateObject(),cJSON_Delete);cJSON_AddStringToObject(j.get(),"ticket",ticket.c_str());return send(req,j.get());
+}
+esp_err_t handler_mute(httpd_req_t *req){
+    if(!token_ok_any(req))return send_unauthorized(req);
+    if(req->method==HTTP_POST){
+        if(req->content_len<=0||req->content_len>128)return fail(req,"静音操作长度无效");
+        char body[129]{};size_t p=0;while(p<static_cast<size_t>(req->content_len)){int n=httpd_req_recv(req,body+p,req->content_len-p);if(n<=0)return fail(req,"静音操作接收中断");p+=n;}
+        Json j(cJSON_Parse(body),cJSON_Delete);const char *call=field(j.get(),"call"),*op=field(j.get(),"op");
+        if(!fmo::cloud_call_valid(call)||!op||(std::strcmp(op,"add")&&std::strcmp(op,"del")))return fail(req,"静音呼号或操作无效");
+        if(!fmo::roll_mute_request(call,!std::strcmp(op,"del")))return fail(req,"通联未连接或管理操作正在进行");
+        Json reply(cJSON_CreateObject(),cJSON_Delete);cJSON_AddBoolToObject(reply.get(),"ok",true);cJSON_AddStringToObject(reply.get(),"status","pending");return send(req,reply.get());
+    }
+    char calls[32][13]{};int state=0;const unsigned count=fmo::roll_mutes(calls,&state);
+    Json j(cJSON_CreateObject(),cJSON_Delete);auto *items=cJSON_AddArrayToObject(j.get(),"items");
+    for(unsigned i=0;i<count;++i){auto *v=cJSON_CreateObject();cJSON_AddItemToArray(items,v);cJSON_AddStringToObject(v,"call",calls[i]);}
+    cJSON_AddStringToObject(j.get(),"status",state==1?"pending":state==2?"queued":state==3?"confirmed":state==-2?"timeout":state<0?"failed":"idle");return send(req,j.get());
+}
+esp_err_t handler_roll_page(httpd_req_t *req){
+    if(!token_ok_any(req))return send_unauthorized(req);
+    if(s_lan_server){
+        char cookie[64]{};
+        std::snprintf(cookie,sizeof(cookie),"pt=%lu; Path=/; SameSite=Strict",
+                      static_cast<unsigned long>(s_lan_token.load()));
+        httpd_resp_set_hdr(req,"Set-Cookie",cookie);
+    }
+    httpd_resp_set_type(req,"text/html; charset=utf-8");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    return httpd_resp_sendstr(req,R"HTML(<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FMO 点名</title><style>body{font:16px system-ui;margin:24px;background:#151c24;color:#e7edf3}button{padding:10px;border:0;border-radius:8px}table{width:100%;border-collapse:collapse;margin-top:20px}td,th{padding:12px 6px;text-align:left;border-bottom:1px solid #364452}small{color:#aec0d2}</style><h1>FMO 实时点名</h1><p id="state">连接设备…</p><small>记录设备实际播放的语音。呼号和设备资料来自频道广播。</small><p><button id="clear">清空当前列表</button> <button id="export">导出 CSV</button></p><table><thead><tr><th>呼号</th><th>最后抄收</th><th>次数</th><th>频率 / 设备 / 天线</th></tr></thead><tbody id="rows"></tbody></table><script>
+(()=>{let seq=0,records=new Map();const $=x=>document.getElementById(x);
+const controls=document.createElement('p'),call=document.createElement('input'),info=document.createElement('small');call.placeholder='管理呼号';call.maxLength=12;controls.append(call);
+for(const [text,op] of [['静音','add'],['解除静音','del']]){const b=document.createElement('button');b.textContent=text;b.onclick=async()=>{try{const c=call.value.trim().toUpperCase();if(!/^[A-Z0-9/-]{2,12}$/.test(c))throw Error('请输入有效呼号');const r=await fetch('/api/mute',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({call:c,op})});const j=await r.json();if(!r.ok)throw Error(j.error||'管理操作失败');info.textContent='管理操作待发送；服务器权限决定是否生效'}catch(e){info.textContent=e.message}};controls.append(b)}
+const ticket=document.createElement('button');ticket.textContent='生成管理票据';ticket.onclick=async()=>{try{const r=await fetch('/api/admin_ticket',{cache:'no-store'}),j=await r.json();if(!r.ok)throw Error(j.error||'签名失败');const box=document.createElement('textarea');box.readOnly=true;box.value=j.ticket;box.style.width='100%';controls.append(box);ticket.disabled=true;info.textContent='已生成当前设备签名票据'}catch(e){info.textContent=e.message}};controls.append(ticket,info);$('rows').closest('table').before(controls);
+function paint(){const body=$('rows');body.replaceChildren();for(const v of [...records.values()].sort((a,b)=>b.t-a.t)){const row=document.createElement('tr');for(const text of [v.c,new Date(v.t*1000).toLocaleTimeString(),String(v.n),[v.f,v.r,v.a].filter(Boolean).join(' / ')]){const cell=document.createElement('td');cell.textContent=text;row.appendChild(cell)}body.appendChild(row)}}
+let pollTimer=0,polling=false,pollDelay=1000;
+async function poll(){if(document.hidden||polling)return;polling=true;try{const r=await fetch('/api/roll?since='+seq,{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);const j=await r.json();if(j.lost)$('state').textContent='事件缓存已更新，部分旧记录未抄收';else $('state').textContent='正在监听 · '+new Date(j.now*1000).toLocaleTimeString();for(const e of j.evt||[]){const v=records.get(e.c)||{c:e.c,n:0};Object.assign(v,e,{n:v.n+1});records.set(e.c,v)}seq=j.seq;pollDelay=(j.evt||[]).length?1000:Math.min(5000,pollDelay+1000);paint()}catch(e){$('state').textContent='设备连接中断，正在重试';pollDelay=Math.min(15000,pollDelay*2)}finally{polling=false;if(!document.hidden)pollTimer=setTimeout(poll,pollDelay)}}
+document.addEventListener('visibilitychange',()=>{clearTimeout(pollTimer);if(!document.hidden){pollDelay=1000;poll()}});
+$('clear').onclick=()=>{records.clear();paint()};$('export').onclick=()=>{const quote=x=>'"'+String(x||'').replaceAll('"','""')+'"';const text='\ufeff呼号,最后抄收,次数,频率,设备,天线\n'+[...records.values()].map(v=>[v.c,new Date(v.t*1000).toISOString(),v.n,v.f,v.r,v.a].map(quote).join(',')).join('\n');const u=URL.createObjectURL(new Blob([text],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=u;a.download='fmo-roll.csv';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)};poll()})();
+</script></html>)HTML");
+}
+esp_err_t handler_roll_events(httpd_req_t *req){
+    if(!token_ok_any(req))return send_unauthorized(req);
+    char query[128]{},value[16]{};uint32_t since=0;
+    if(httpd_req_get_url_query_str(req,query,sizeof(query))==ESP_OK&&
+       httpd_query_key_value(query,"since",value,sizeof(value))==ESP_OK){
+        char *end=nullptr;const auto n=std::strtoull(value,&end,10);
+        if(!*value||*end||n>UINT32_MAX)return fail(req,"无效的点名游标");
+        since=static_cast<uint32_t>(n);
+    }
+    std::unique_ptr<fmo::RollEvent[]> events(new(std::nothrow) fmo::RollEvent[24]);
+    if(!events)return fail(req,"点名内存不足");
+    uint32_t sequence=0;bool lost=false;
+    const unsigned count=fmo::roll_snapshot(since,events.get(),24,&sequence,&lost);
+    Json j(cJSON_CreateObject(),cJSON_Delete);if(!j)return fail(req,"点名内存不足");
+    cJSON_AddNumberToObject(j.get(),"now",time(nullptr));cJSON_AddNumberToObject(j.get(),"seq",sequence);
+    cJSON_AddBoolToObject(j.get(),"lost",lost);auto *list=cJSON_AddArrayToObject(j.get(),"evt");
+    for(unsigned i=0;i<count;++i){
+        const auto &e=events[i];auto *item=cJSON_CreateObject();cJSON_AddItemToArray(list,item);
+        cJSON_AddNumberToObject(item,"s",e.sequence);cJSON_AddStringToObject(item,"c",e.callsign);
+        cJSON_AddNumberToObject(item,"t",e.utc);cJSON_AddStringToObject(item,"f",e.frequency);
+        cJSON_AddStringToObject(item,"r",e.rig);cJSON_AddStringToObject(item,"a",e.antenna);
+    }
+    return send(req,j.get());
+}
 } // namespace
 
 bool fmo_http_register(httpd_handle_t server) {
@@ -890,6 +1608,7 @@ bool fmo_http_register(httpd_handle_t server) {
         {"/fmo", HTTP_GET, handler_fmo_page, nullptr},
         {"/api/fmo", HTTP_GET, auth_fmo_settings, nullptr},
         {"/api/fmo", HTTP_POST, auth_fmo_settings, nullptr},
+        {"/api/restore/status", HTTP_GET, auth_restore_status, nullptr},
         {"/api/fmo/ca", HTTP_GET, auth_fmo_ca, nullptr},
         {"/api/fmo/ca", HTTP_POST, auth_fmo_ca, nullptr},
         {"/api/fmo/stamp", HTTP_GET, auth_fmo_stamp, nullptr},
@@ -898,6 +1617,12 @@ bool fmo_http_register(httpd_handle_t server) {
         {"/api/fmo/beep", HTTP_GET, auth_fmo_beep, nullptr},
         {"/api/fmo/beep", HTTP_POST, auth_fmo_beep, nullptr},
         {"/api/fmo/beep", HTTP_DELETE, auth_fmo_beep, nullptr},
+        {"/roll", HTTP_GET, handler_roll_page, nullptr},
+        {"/api/roll", HTTP_GET, handler_roll_events, nullptr},
+        {"/api/dump", HTTP_GET, handler_dump, nullptr},
+        {"/api/admin_ticket",HTTP_GET,handler_admin_ticket,nullptr},
+        {"/api/mute",HTTP_GET,handler_mute,nullptr},
+        {"/api/mute",HTTP_POST,handler_mute,nullptr},
     };
     for (const auto &r : routes) {
         if (httpd_register_uri_handler(server, &r) != ESP_OK) return false;
@@ -905,11 +1630,12 @@ bool fmo_http_register(httpd_handle_t server) {
     return true;
 }
 
-bool fmo_http_start_lan(char *url_out, size_t url_cap) {
+bool fmo_http_start_lan(char *url_out, size_t url_cap,bool roll_only) {
     if (s_lan_server) {
+        if(s_lan_roll!=roll_only)return false;
         const std::string ip = WifiManager::GetInstance().GetIpAddress();
         if (url_out && url_cap && !ip.empty()) {
-            std::snprintf(url_out, url_cap, "http://%s/fmo?t=%lu", ip.c_str(),
+            std::snprintf(url_out, url_cap, "http://%s/%s?t=%lu", ip.c_str(),roll_only?"roll":"fmo",
                           static_cast<unsigned long>(s_lan_token.load(std::memory_order_acquire)));
         }
         return true;
@@ -926,8 +1652,9 @@ bool fmo_http_start_lan(char *url_out, size_t url_cap) {
     s_lan_token.store(tok, std::memory_order_release);
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    // Both servers expose certificate verification and Ed25519 ticket signing.
     config.stack_size = 12288;
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 24;
     config.max_open_sockets = 3;
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 5;
@@ -940,22 +1667,35 @@ bool fmo_http_start_lan(char *url_out, size_t url_cap) {
         return false;
     }
     s_lan_server = srv;
+    s_lan_roll=roll_only;
     const httpd_uri_t extra_routes[] = {
         {"/", HTTP_GET, handler_fmo_page, nullptr},
         {"/api/setup", HTTP_GET, handler_lan_setup, nullptr},
         {"/api/time", HTTP_POST, handler_lan_time, nullptr},
     };
-    bool ok = fmo_http_register(srv);
-    for (const auto &rt : extra_routes) {
-        if (ok && httpd_register_uri_handler(srv, &rt) != ESP_OK) ok = false;
+    bool ok=true;
+    if(roll_only){
+        const httpd_uri_t routes[]={
+            {"/roll",HTTP_GET,handler_roll_page,nullptr},
+            {"/api/roll",HTTP_GET,handler_roll_events,nullptr},
+            {"/api/admin_ticket",HTTP_GET,handler_admin_ticket,nullptr},
+            {"/api/mute",HTTP_GET,handler_mute,nullptr},
+            {"/api/mute",HTTP_POST,handler_mute,nullptr}};
+        for(const auto &rt:routes)if(httpd_register_uri_handler(srv,&rt)!=ESP_OK)ok=false;
+    }else{
+        ok=fmo_http_register(srv);
+        for (const auto &rt : extra_routes) {
+            if (ok && httpd_register_uri_handler(srv, &rt) != ESP_OK) ok = false;
+        }
     }
     if (!ok) {
         fmo_http_stop_lan();
         return false;
     }
     if (url_out && url_cap) {
-        std::snprintf(url_out, url_cap, "http://%s/fmo?t=%lu", ip.c_str(), static_cast<unsigned long>(tok));
+        std::snprintf(url_out, url_cap, "http://%s/%s?t=%lu", ip.c_str(),roll_only?"roll":"fmo",static_cast<unsigned long>(tok));
     }
+    if(roll_only)fmo::roll_enable(true);
     ESP_LOGI("fmo_http", "FMO standalone LAN web server started on http://%s/fmo (free=%u)",
              ip.c_str(), (unsigned)esp_get_free_heap_size());
     return true;
@@ -968,6 +1708,7 @@ void fmo_http_stop_lan() {
         ESP_LOGI("fmo_http", "FMO standalone LAN web server stopped (free=%u)", (unsigned)esp_get_free_heap_size());
     }
     s_lan_token.store(0, std::memory_order_release);
+    s_lan_roll=false;fmo::roll_enable(false);
 }
 
 bool fmo_http_lan_active() {

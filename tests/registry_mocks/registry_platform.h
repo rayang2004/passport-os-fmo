@@ -31,7 +31,7 @@ using esp_pm_lock_handle_t=int*;
 inline int esp_pm_lock_create(int,int,const char*,esp_pm_lock_handle_t *p){*p=new int(0);return 0;}
 inline void esp_pm_lock_acquire(esp_pm_lock_handle_t p){++*p;}
 inline void esp_pm_lock_release(esp_pm_lock_handle_t p){--*p;assert(*p>=0);}
-enum class WifiPowerSaveLevel{LOW_POWER,BALANCED};
+enum class WifiPowerSaveLevel{LOW_POWER,BALANCED,PERFORMANCE};
 class WifiManager{public: static WifiManager& GetInstance(){static WifiManager w;return w;}
  void SetPowerSaveLevel(WifiPowerSaveLevel){} };
 struct lv_obj_t{};

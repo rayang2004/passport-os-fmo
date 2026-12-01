@@ -12,6 +12,13 @@
 #include "fmo_wire.h"
 #include "fmo_mqtt.h"
 #include "fmo_book.h"
+#include "fmo_roll.h"
+#include "fmo_dm.h"
+#include "fmo_cloud.h"
+#ifdef ESP_PLATFORM
+#include "fmo_cloud_flash.h"
+#endif
+#include "fmo_gallery.h"
 #include "fmo_favorites.h"
 #include "fmo_stamp.h"
 #include "fmo_beep.h"
@@ -20,6 +27,10 @@
 #include "fmo_announcements.h"
 #include "fmo_announcement_pages.h"
 #include "fmo_aprs.h"
+#include "fmo_retry.h"
+#ifdef ESP_PLATFORM
+#include "fmo_wait.h"
+#endif
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include "bsp_audio.h"
 #include "bsp_audio_workspace.h"
@@ -66,12 +77,27 @@ constexpr const fmo::DiscoveryChain *discovery_chain=nullptr;
 // xiaozhi_audio's 22 KiB worker stack). Give the FMO task the full realtime
 // audio workspace and place the small RX queue/assembly storage on the heap.
 constexpr size_t kStackBytes=audio_workspace::kRealtimeBytes;
-struct Raw {uint16_t size;uint8_t data[fmo::kPacketMax];};
+struct Raw {uint16_t size;bool direct=false;uint8_t data[fmo::kPacketMax];};
 constexpr unsigned kQueueCount=6;
 static_assert(kStackBytes<=audio_workspace::kRealtimeBytes);
 StaticTask_t task_buffer;
 StaticQueue_t queue_buffer;
 TaskHandle_t worker;
+bool workspace_acquired=false;
+#ifdef ESP_PLATFORM
+fmo::WakeSocket wake_socket;
+std::atomic<bool> realtime_wifi{false};
+void set_realtime_wifi(bool active){
+    if(realtime_wifi.exchange(active)!=active)
+        WifiManager::GetInstance().SetPowerSaveLevel(active?WifiPowerSaveLevel::PERFORMANCE:WifiPowerSaveLevel::BALANCED);
+}
+#endif
+void wake_worker(){
+    if(worker)xTaskNotifyGive(worker);
+#ifdef ESP_PLATFORM
+    wake_socket.notify();
+#endif
+}
 QueueHandle_t queue;
 uint8_t *rx_storage;
 std::atomic<bool> stop_requested{false},running{false},talk_requested{false},connected{false},switch_requested{false};
@@ -98,7 +124,58 @@ fmo::MqttInbox mqtt_inbox;
 std::atomic<fmo::MqttConnection> mqtt_connection{fmo::MqttConnection::Connecting};
 fmo::NodeConnections mqtt_connections;
 fmo::MuteList mqtt_mutelist;
+std::mutex mute_request_mutex;
+char mute_request_call[13]{};
+bool mute_request_remove=false;
+int mute_request_status=0;
+int64_t mute_request_deadline=0;
+void cancel_mute_request(){
+    std::lock_guard<std::mutex> lock(mute_request_mutex);
+    if(mute_request_status==1||mute_request_status==2)mute_request_status=-1;
+}
+void receive_mute_snapshot(const char *topic,const uint8_t *payload,size_t size){
+    std::lock_guard<std::mutex> lock(mute_request_mutex);
+    if(!mqtt_mutelist.apply_topic(topic,payload,size))return;
+    if(mute_request_status!=2||std::strcmp(topic,"FMO/REGU/MUTELIST"))return;
+    if(esp_timer_get_time()>=mute_request_deadline){mute_request_status=-2;return;}
+    if(mqtt_mutelist.is_muted(mute_request_call)!=mute_request_remove)mute_request_status=3;
+}
+void process_mute_request(){
+    std::lock_guard<std::mutex> lock(mute_request_mutex);
+    if(mute_request_status==2){
+        if(!connected)mute_request_status=-1;
+        else if(esp_timer_get_time()>=mute_request_deadline)mute_request_status=-2;
+        return;
+    }
+    if(mute_request_status!=1)return;
+    char calls[32][13]{};unsigned count=mqtt_mutelist.snapshot(calls);
+    unsigned i=0;while(i<count&&std::strcmp(calls[i],mute_request_call))++i;
+    if(mute_request_remove&&i<count){for(unsigned j=i+1;j<count;++j)std::strcpy(calls[j-1],calls[j]);--count;}
+    else if(!mute_request_remove&&i==count){if(count==32){mute_request_status=-1;return;}std::strcpy(calls[count++],mute_request_call);}
+    char payload[416]{};size_t p=0;
+    for(unsigned j=0;j<count;++j){if(j)payload[p++]=',';const size_t n=std::strlen(calls[j]);std::memcpy(payload+p,calls[j],n);p+=n;}
+    if(!mqtt||!connected){mute_request_status=-1;return;}
+    // Wait for the broker snapshot before filtering voice; queued does not
+    // establish that the server accepted an administrative change.
+    mute_request_status=2;
+    mute_request_deadline=esp_timer_get_time()+15000000;
+    if(esp_mqtt_client_publish(mqtt,"FMO/REGU/MUTELIST",payload,p,1,0)<0)mute_request_status=-1;
+}
+fmo::ServerInfo mqtt_server_info;
 char current_speaker[13]{};
+std::atomic<uint32_t> mqtt_self_uid{0};
+fmo::DmSession dm_session;
+const char *voice_tx_topic(char out[32]){
+    return dm_session.state()==fmo::DmState::Active&&dm_session.topic(out)?out:"FMO/RAW";
+}
+bool send_dm_control(const fmo::Credential &identity,bool bye=false){
+    if(!mqtt||!connected)return false;
+    char topic[32]{},text[48]{};
+    if(!dm_session.topic(topic))return false;
+    if(bye)std::strcpy(text,"DMBYE");
+    else std::snprintf(text,sizeof(text),"DMHELLO,%lu,%s",static_cast<unsigned long>(identity.uid),fmo::bare_callsign(identity.callsign));
+    return esp_mqtt_client_publish(mqtt,topic,text,std::strlen(text),0,0)>=0;
+}
 
 #ifdef ESP_PLATFORM
 void load_peer_meta_flash(fmo::PeerMetaCache *cache){
@@ -295,6 +372,22 @@ void stamp_widget_show(const uint8_t *pixels,uint32_t color_rgb){
     lv_obj_set_pos(state_label,20,238);lv_obj_set_width(state_label,200);lv_obj_set_height(state_label,24);lv_obj_set_style_text_color(state_label,lv_color_hex(0x8b98a5),0);
     lv_obj_set_pos(hint_label,10,272);
 }
+void stamp_widget_try_gallery(const char *id){
+#ifdef ESP_PLATFORM
+    if(!stamp_image_buf||!stamp_image||!fmo::gallery_id_valid(id))return;
+    char native_path[32]{};
+    if(fmo::gallery_native_source(id,native_path)){
+        lv_image_set_src(stamp_image,native_path);
+        lv_obj_set_pos(stamp_image,(240-104)/2,70);
+        lv_obj_invalidate(stamp_image);return;
+    }
+    if(fmo::gallery_render(id,stamp_image_buf)){
+        lv_image_cache_drop(&stamp_dsc);lv_image_set_src(stamp_image,&stamp_dsc);lv_obj_invalidate(stamp_image);
+    }
+#else
+    (void)id;
+#endif
+}
 
 void show(const char *state,const char *relay=nullptr,const char *call=nullptr){
     if(page!=fmo::Page::Main)return;
@@ -366,6 +459,9 @@ void show_relay(const fmo::Relay &relay,const fmo::RelayList &list,uint32_t now)
             if(count>9999)std::snprintf(summary,sizeof(summary),"最近节点连接 9999+");
             else std::snprintf(summary,sizeof(summary),"最近节点连接 %lu",static_cast<unsigned long>(count));
         }
+        uint32_t peak=0;
+        if(connected&&mqtt_server_info.read(esp_timer_get_time(),&count,&peak))
+            std::snprintf(summary,sizeof(summary),"中继在线 %lu · 峰值 %lu",static_cast<unsigned long>(count),static_cast<unsigned long>(peak));
         std::snprintf(caption,sizeof(caption),"%s\n%s",name,summary);fmo_pixel_label_set_text(relay_label,caption);
     }bsp_lvgl_unlock();
 }
@@ -487,7 +583,7 @@ void web_config_view(const char *full_url,const char *short_url){
     bsp_lvgl_unlock();
 }
 #endif
-constexpr const char *kMenuItems[]={"选择服务器","抄收记录","播放音量","手机配置","返回通联","退出FMO","发送APRS CQ","发送友台信标","友台广播","活动公告","收藏服务器","我的印章","短消息","结束信令音","连接内置中继","开机后台守听","转后台守听","兼容模式"};
+constexpr const char *kMenuItems[]={"选择服务器","抄收记录","播放音量","手机配置","返回通联","退出FMO","发送APRS CQ","发送友台信标","友台广播","活动公告","收藏服务器","我的印章","短消息","结束信令音","连接内置中继","开机后台守听","转后台守听","兼容模式","实时点名开关","选择私呼友台","结束私呼"};
 constexpr unsigned kMenuSize=sizeof(kMenuItems)/sizeof(*kMenuItems);
 
 void menu_view(unsigned index){
@@ -520,7 +616,7 @@ void stamp_view(const fmo::StampConfig &cfg,unsigned preview_index,const uint8_t
     if(screen){
         ui_apply_mode(fmo::Page::Stamp,"我的印章");
         if(is_custom)stamp_widget_show(custom_pixels,cfg.color_rgb);
-        else stamp_widget_show_builtin(preview_index,cfg.color_rgb);
+        else {stamp_widget_show_builtin(preview_index,cfg.color_rgb);stamp_widget_try_gallery(cfg.style_id);}
         lv_obj_remove_flag(call_label,LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_height(relay_label,40);
         const char *shown_call=(callsign&&*callsign)?fmo::bare_callsign(callsign):"FMO STAMP";
@@ -574,31 +670,42 @@ void beep_view(const fmo::BeepConfig &cfg,unsigned mode_index,const char *status
     }bsp_lvgl_unlock();
 }
 void history_view(const fmo::ContactBook *book,unsigned index,bool available,const fmo::PeerStamps *peer_stamps=nullptr){
+    fmo::Contact selected;unsigned total=0;
+    if(available&&book){
+        available=fmo::contact_book_page(*book,index,&selected,1,&total);
+        if(available&&total&&index>=total){
+            index%=total;
+            available=fmo::contact_book_page(*book,index,&selected,1,&total);
+        }
+    }
+    char learned_style[8]{};
+    if(available&&total&&peer_stamps){
+        const char *learned=peer_stamps->find(selected.callsign);
+        if(learned)std::strcpy(learned_style,learned);
+    }
     if(!bsp_lvgl_lock(100))return;
     if(screen){
         ui_apply_mode(fmo::Page::History,"护照章册");
         lv_obj_set_height(relay_label,48);
         fmo_pixel_label_set_text(hint_label,"上下键翻阅 · 确定回菜单\n长按下键返回通联");
-        if(!available||!book||!book->count){
+        if(!available||!book||!total){
             stamp_widget_hide();
             lv_obj_add_flag(call_label,LV_OBJ_FLAG_HIDDEN);
             fmo_pixel_label_set_text(relay_label,available?"暂无抄收记录":"抄收册暂不可读");
             fmo_pixel_label_set_text(state_label,available?"成功播放友台语音后记录":"原记录未被覆盖");
         }else {
-            unsigned order[fmo::ContactBook::capacity];
-            for(unsigned i=0;i<book->count;++i)order[i]=i;
-            std::sort(order,order+book->count,[&](unsigned a,unsigned b){return book->contacts[a].last_seen>book->contacts[b].last_seen;});
-            index%=book->count;const auto &c=book->contacts[order[index]];
-            const char *learned=peer_stamps?peer_stamps->find(c.callsign):nullptr;
+            const auto &c=selected;
+            const char *learned=learned_style[0]?learned_style:nullptr;
             const int bidx=learned?fmo::stamp_builtin_index(learned):-1;
             const unsigned style_idx=bidx>=0?unsigned(bidx):fmo::stamp_fallback_index(c.callsign);
             stamp_widget_show_builtin(style_idx,fmo::kDefaultStampColor);
+            if(learned)stamp_widget_try_gallery(learned);
             const int offset=fmo_tz_offset_sec();
             char first[24]{},last[24]{},dates[100],count[80];tm date{};time_t utc=static_cast<time_t>(c.first_seen)+offset;
             gmtime_r(&utc,&date);std::strftime(first,sizeof(first),"%Y-%m-%d %H:%M",&date);utc=static_cast<time_t>(c.last_seen)+offset;
             gmtime_r(&utc,&date);std::strftime(last,sizeof(last),"%Y-%m-%d %H:%M",&date);
             std::snprintf(dates,sizeof(dates),"初次 %s\n最近 %s",first,last);
-            std::snprintf(count,sizeof(count),"%u/%u 位 · 抄收 %lu 次",index+1,book->count,static_cast<unsigned long>(c.receptions));
+            std::snprintf(count,sizeof(count),"%u/%u 位 · 抄收 %lu 次",index+1,total,static_cast<unsigned long>(c.receptions));
             lv_obj_remove_flag(call_label,LV_OBJ_FLAG_HIDDEN);fmo_pixel_label_set_text(call_label,c.callsign);
             fmo_pixel_label_set_text(relay_label,dates);fmo_pixel_label_set_text(state_label,count);
         }
@@ -737,7 +844,12 @@ fmo::UiAction process_controls(fmo::Navigation &nav,fmo::RelayList &servers,cons
         const int delta=int(std::min<unsigned>(next-nav.seen_next,64))-int(std::min<unsigned>(previous-nav.seen_previous,64));nav.seen_next=next;nav.seen_previous=previous;
         talk_requested=false;
         if(page==fmo::Page::Menu){nav.menu_index=(int(nav.menu_index)+delta%int(kMenuSize)+int(kMenuSize))%int(kMenuSize);menu_view(nav.menu_index);}
-        else if(page==fmo::Page::History){if(book&&book->count)nav.history_index=(int(nav.history_index)+delta%int(book->count)+int(book->count))%int(book->count);history_view(book,nav.history_index,available,peer_stamps);}
+        else if(page==fmo::Page::History||page==fmo::Page::PrivateContacts){
+            unsigned total=0;
+            if(book&&available&&fmo::contact_book_page(*book,0,nullptr,0,&total)&&total)
+                nav.history_index=(int(nav.history_index)+delta%int(total)+int(total))%int(total);
+            history_view(book,nav.history_index,available,peer_stamps);
+        }
         else if(page==fmo::Page::Favorites){if(favorites&&favorites->count)nav.favorite_index=(int(nav.favorite_index)+delta%int(favorites->count)+int(favorites->count))%int(favorites->count);favorites_view(favorites,servers,nav.favorite_index,favorites_writable);}
         else if(page==fmo::Page::Announcements){move_announcement(announcements,nav,delta);}
         else if(page==fmo::Page::Messages){
@@ -761,6 +873,7 @@ fmo::UiAction process_controls(fmo::Navigation &nav,fmo::RelayList &servers,cons
             beep_view(bc,nav.beep_index);
         }
         else if(page==fmo::Page::Servers){servers.move(delta);server_list_view(servers,time(nullptr),favorites);}
+        else if(page==fmo::Page::WebConfig&&delta<0)return fmo::UiAction::OpenGlobalSetup;
     }
     if(favorite_requested.exchange(false)&&(page==fmo::Page::Servers||page==fmo::Page::Favorites)){
         talk_requested=false;switch_requested=false;const bool removing=page==fmo::Page::Favorites;
@@ -803,8 +916,19 @@ fmo::UiAction process_controls(fmo::Navigation &nav,fmo::RelayList &servers,cons
         case 15:return fmo::UiAction::ToggleSentinel;
         case 16:return fmo::UiAction::BackgroundListen;
         case 17:return fmo::UiAction::ToggleCompat;
+        case 18:return fmo::UiAction::ToggleRoll;
+        case 19:
+            page=fmo::Page::PrivateContacts;nav.history_index=0;history_view(book,0,available,peer_stamps);
+            if(bsp_lvgl_lock(100)){
+                fmo_pixel_label_set_text(hint_label,"上下选择友台 · 确定私呼\n长按下键返回频道");
+                bsp_lvgl_unlock();
+            }
+            break;
+        case 20:return fmo::UiAction::EndDm;
         }
-    }else if(page==fmo::Page::Stamp){return fmo::UiAction::SaveStamp;}
+    }else if(page==fmo::Page::PrivateContacts){return fmo::UiAction::StartDm;}
+    else if(page==fmo::Page::Roll||page==fmo::Page::WebConfig){normal_view();}
+    else if(page==fmo::Page::Stamp){return fmo::UiAction::SaveStamp;}
     else if(page==fmo::Page::Beep){return fmo::UiAction::SaveBeep;}
     else if(page==fmo::Page::History||page==fmo::Page::Volume||page==fmo::Page::Broadcast||page==fmo::Page::Peers||page==fmo::Page::Announcements||page==fmo::Page::Messages){page=fmo::Page::Menu;menu_view(nav.menu_index);}
     else if(page==fmo::Page::Favorites){
@@ -843,11 +967,15 @@ const char *mqtt_connection_message(fmo::MqttConnection state){
 void event(void *,esp_event_base_t,int32_t id,void *data){
     auto *e=static_cast<esp_mqtt_event_handle_t>(data);
     if(id==MQTT_EVENT_CONNECTED){
-        mqtt_inbox.reset();mqtt_connections.reset();mqtt_mutelist.reset();mqtt_connection=fmo::MqttConnection::Online;connected=true;
+        mqtt_inbox.reset();mqtt_connections.reset();mqtt_mutelist.reset();mqtt_server_info.reset();mqtt_connection=fmo::MqttConnection::Online;connected=true;
         esp_mqtt_client_subscribe(e->client,"FMO/RAW",0);
         esp_mqtt_client_subscribe(e->client,"FMO/REGU/MUTELIST/#",0);
+        esp_mqtt_client_subscribe(e->client,"FMO/SERVER_INFO",0);
+        char direct_topic[32]{};
+        std::snprintf(direct_topic,sizeof(direct_topic),"FMO/DM/%lu",static_cast<unsigned long>(mqtt_self_uid.load()));
+        esp_mqtt_client_subscribe(e->client,direct_topic,0);
         esp_mqtt_client_subscribe(e->client,"$SYS/brokers/+/stats/connections/count",0);
-        if(worker)xTaskNotifyGive(worker);
+        wake_worker();
     }else if(id==MQTT_EVENT_DISCONNECTED||id==MQTT_EVENT_ERROR){
         using State=fmo::MqttConnection;
         if(id==MQTT_EVENT_ERROR){
@@ -863,24 +991,40 @@ void event(void *,esp_event_base_t,int32_t id,void *data){
             auto state=mqtt_connection.load();
             if(state==State::Online||state==State::Connecting)mqtt_connection=State::Disconnected;
         }
-        connected=false;talk_requested=false;mqtt_inbox.reset();mqtt_connections.reset();mqtt_mutelist.reset();
-        if(worker)xTaskNotifyGive(worker);
+        connected=false;talk_requested=false;mqtt_inbox.reset();mqtt_connections.reset();mqtt_mutelist.reset();mqtt_server_info.reset();
+        cancel_mute_request();
+        wake_worker();
     }else if(id==MQTT_EVENT_DATA){
         if(stop_requested||!queue||!assembly)return;
         const auto kind=mqtt_inbox.feed(e->topic,e->topic_len,e->data,e->data_len,e->current_data_offset,e->total_data_len,assembly,fmo::kPacketMax);
-        if(kind==fmo::MqttKind::Voice){Raw raw{};raw.size=e->total_data_len;std::memcpy(raw.data,assembly,raw.size);xQueueSend(queue,&raw,0);if(worker)xTaskNotifyGive(worker);}
+        if(kind==fmo::MqttKind::Voice||kind==fmo::MqttKind::Direct){
+            Raw raw{};raw.size=e->total_data_len;raw.direct=kind==fmo::MqttKind::Direct;
+            if(raw.direct){
+                char expected[32]{};
+                std::snprintf(expected,sizeof(expected),"FMO/DM/%lu",static_cast<unsigned long>(mqtt_self_uid.load()));
+                if(std::strcmp(expected,mqtt_inbox.last_topic))return;
+            }
+            std::memcpy(raw.data,assembly,raw.size);xQueueSend(queue,&raw,0);wake_worker();
+        }
         else if(kind==fmo::MqttKind::NodeConnections){uint32_t count;if(fmo::node_connection_count(assembly,e->total_data_len,&count))mqtt_connections.update(count,esp_timer_get_time());}
-        else if(kind==fmo::MqttKind::MuteList){mqtt_mutelist.apply_topic(mqtt_inbox.last_topic,assembly,static_cast<size_t>(e->total_data_len));}
+        else if(kind==fmo::MqttKind::MuteList){receive_mute_snapshot(mqtt_inbox.last_topic,assembly,static_cast<size_t>(e->total_data_len));}
+        else if(kind==fmo::MqttKind::ServerInfo){mqtt_server_info.update(assembly,static_cast<size_t>(e->total_data_len),esp_timer_get_time());}
     }
 }
 void close_mqtt(){
     connected=false;talk_requested=false;
+    cancel_mute_request();
+    dm_session.stop();
     if(mqtt){esp_mqtt_client_stop(mqtt);esp_mqtt_client_destroy(mqtt);mqtt=nullptr;}
-    mqtt_inbox.reset();mqtt_connections.reset();mqtt_mutelist.reset();mqtt_connection=fmo::MqttConnection::Connecting;if(queue)xQueueReset(queue);
+    mqtt_inbox.reset();mqtt_connections.reset();mqtt_mutelist.reset();mqtt_server_info.reset();mqtt_connection=fmo::MqttConnection::Connecting;if(queue)xQueueReset(queue);
 }
 bool start_mqtt(const fmo::Credential &identity,const uint8_t *secret,const fmo::Relay &relay,std::string *uri,std::string *password){
+    mqtt_self_uid=identity.uid;dm_session.bind(identity.uid);
     mqtt_connection=fmo::MqttConnection::LocalSetupFailed;
     const bool builtin=fmo::is_builtin_relay(relay);
+#ifdef ESP_PLATFORM
+    if(builtin)fmo_http_refresh_guest_secret();
+#endif
     const bool auth_ok=builtin?fmo::guest_jwt_password(identity,time(nullptr),password):fmo::auth_password(identity,secret,relay,time(nullptr),password);
     if(!auth_ok)return false;
     *uri="mqtt://"+std::string(relay.host)+":"+std::to_string(relay.port);
@@ -954,6 +1098,9 @@ void stop_capture(bool &audio,bool &capturing,bool &encoding,bool &decoder_ready
     if(queue)xQueueReset(queue);
 }
 void cleanup_session(fmo::Credential &identity,uint8_t *secret,std::string &uri,std::string &password,std::string &error,int &aprs,bool audio){
+#ifdef ESP_PLATFORM
+    set_realtime_wifi(false);
+#endif
     talk_requested=false;
     close_mqtt();
     if(aprs>=0){close(aprs);aprs=-1;}
@@ -1009,7 +1156,8 @@ __attribute__((noinline)) void finish_ptt_with_beep(const fmo::BeepConfig &cfg,c
     fmo::BeepStream stream;
     stream.open(cfg);
     const uint32_t total=stream.total_samples();
-    const char *tx_call=compat_tx?fmo::bare_callsign(identity.callsign):identity.callsign;
+    char tx_call[13]{};
+    if(!fmo::voice_header_callsign(identity.callsign,compat_tx,tx_call))return;
     ESP_LOGI("fmo","Roger beep (%s, %lu samples) TX+play",stream.is_custom()?"custom":"builtin",static_cast<unsigned long>(total));
     if(connected&&mqtt&&encoder){
         for(uint32_t off=0;off<total&&!stop_requested&&connected&&!talk_requested;off+=fmo::kBeepFrameSamples){
@@ -1024,7 +1172,8 @@ __attribute__((noinline)) void finish_ptt_with_beep(const fmo::BeepConfig &cfg,c
             packet.count=1;packet.frames[0]={1,encoded,static_cast<size_t>(bytes),tx_index++};
             if(!tx_index)tx_index=1;
             const auto n=fmo::write_packet(outgoing,1400,packet);
-            if(!n||esp_mqtt_client_publish(mqtt,"FMO/RAW",reinterpret_cast<const char *>(outgoing),n,0,0)<0)break;
+            char topic[32]{};
+            if(!n||esp_mqtt_client_publish(mqtt,voice_tx_topic(topic),reinterpret_cast<const char *>(outgoing),n,0,0)<0)break;
             vTaskDelay(pdMS_TO_TICKS(15));
         }
     }
@@ -1095,47 +1244,126 @@ void run(void *){
         custom_stamp.reset(new(std::nothrow) uint8_t[fmo::kStampPixelBytes]);
         if(custom_stamp&&fmo::load_custom_stamp_image(stamp_cfg,custom_stamp.get())!=fmo::StampLoad::Ready)custom_stamp.reset();
     }
-    const bool peer_stamps_writable=peer_stamps&&fmo::load_peer_stamps(peer_stamps.get())!=fmo::StampLoad::Unavailable;
+    bool peer_stamps_writable=peer_stamps&&fmo::load_peer_stamps(peer_stamps.get())!=fmo::StampLoad::Unavailable;
     bool peer_stamps_dirty=false;
-    const bool favorites_writable=favorites&&fmo::load_favorites(favorites.get())!=fmo::FavoritesLoad::Unavailable;
-    bool book_dirty=false;const bool book_writable=book&&fmo::load_contact_book(book.get())!=fmo::BookLoad::Unavailable;
+    bool favorites_writable=favorites&&fmo::load_favorites(favorites.get())!=fmo::FavoritesLoad::Unavailable;
+    bool book_dirty=false;bool book_writable=book&&fmo::load_contact_book(book.get())!=fmo::BookLoad::Unavailable;
+#ifdef ESP_PLATFORM
+    {
+        std::unique_ptr<fmo::CloudArchive> cloud(new(std::nothrow) fmo::CloudArchive);
+        if(cloud&&fmo::load_cloud_working(cloud.get())==fmo::CloudLoad::Ready){
+            if(peer_stamps_writable)fmo::merge_cloud_styles(*cloud,peer_stamps.get());
+        }
+    }
+#endif
     int64_t next_book_save=esp_timer_get_time()+60000000;
     const bool broadcast_config_ok=fmo::load_broadcast_config(&broadcast);bool broadcast_ready=false;
     bool compat_tx=fmo::compat_tx_enabled();
     std::string aprs_login_text,aprs_login_call;
+    bool encoding=false;
+    int64_t last_rx=0;
     auto cleanup=[&](){
 #ifdef ESP_PLATFORM
+        wake_socket.close();
+        set_realtime_wifi(false);
         fmo_http_stop_lan();
         if(peer_meta_dirty&&peer_meta){save_peer_meta_flash(*peer_meta);peer_meta_dirty=false;}
 #endif
-        std::string{}.swap(aprs_login_text);std::string{}.swap(aprs_login_call);cleanup_session(identity,secret,uri,password,error,aprs,audio);if(cache_dirty&&scratch)fmo::save_relay_cache(scratch->servers,time(nullptr));if(book_dirty)fmo::save_contact_book(*book);if(peer_stamps_dirty&&peer_stamps)fmo::save_peer_stamps(*peer_stamps);book.reset();peers.reset();announcements.reset();inbox.reset();favorites.reset();peer_stamps.reset();peer_meta.reset();custom_stamp.reset();scratch.reset();};
+        std::string{}.swap(aprs_login_text);std::string{}.swap(aprs_login_call);cleanup_session(identity,secret,uri,password,error,aprs,audio);if(cache_dirty&&scratch)fmo::save_relay_cache(scratch->servers,time(nullptr));if(book_dirty&&!fmo::finish_contact_book(std::move(book)))ESP_LOGW("fmo","Heard records retained for retry; do not power off");if(peer_stamps_dirty&&peer_stamps)fmo::save_peer_stamps(*peer_stamps);book.reset();peers.reset();announcements.reset();inbox.reset();favorites.reset();peer_stamps.reset();peer_meta.reset();custom_stamp.reset();scratch.reset();
+#ifdef ESP_PLATFORM
+        fmo_http_sync_changed();
+        fmo_http_foreground(false);
+        fmo_http_paused(false);
+#endif
+    };
     fmo::Navigation nav;
+#ifdef ESP_PLATFORM
+    fmo_http_foreground(true);
+    unsigned settings_revision=fmo_http_revision();
+#endif
     auto service_controls=[&](){if(announcements&&announcements->prune(time(nullptr))&&page==fmo::Page::Announcements)announcement_view(announcements.get(),nav);
         const auto action=process_controls(nav,servers,book.get(),book_writable,peers.get(),announcements.get(),favorites.get(),favorites_writable,&stamp_cfg,custom_stamp.get(),peer_stamps.get(),identity.callsign,inbox.get(),&beep_cfg);
         if(action==fmo::UiAction::BackgroundListen)fmo::set_sentinel_session_armed(true);
         else if(action==fmo::UiAction::Exit)fmo::set_sentinel_session_armed(false);
         navigate(action);
         if(action==fmo::UiAction::BackgroundListen)return fmo::UiAction::None;
+        if(action==fmo::UiAction::StartDm){
+            if(connected&&book&&book->count){
+                fmo::Contact target;unsigned total=0;
+                if(!fmo::contact_book_page(*book,nav.history_index,&target,1,&total)||nav.history_index>=total){
+                    show("章册记录暂不可读",nullptr,identity.callsign);return fmo::UiAction::None;
+                }
+                const bool started=dm_session.start(target.uid,fmo::bare_callsign(target.callsign),esp_timer_get_time());
+                if(started&&send_dm_control(identity)){
+                    talk_requested=false;normal_view();show("正在私呼 · 等待友台",target.callsign,identity.callsign);
+                }else{
+                    if(started)dm_session.stop();
+                    show("私呼未发出，请结束当前私呼后重试",nullptr,identity.callsign);
+                }
+            }else show("先连接中继并抄收友台",nullptr,identity.callsign);
+        }
+        if(action==fmo::UiAction::EndDm){
+            talk_requested=false;send_dm_control(identity,true);dm_session.stop();normal_view();
+            show("私呼已结束，返回频道",nullptr,identity.callsign);
+        }
 #ifdef ESP_PLATFORM
+        if(action==fmo::UiAction::ToggleRoll){
+            if(fmo_http_lan_active()){
+                fmo_http_stop_lan();normal_view();show("点名服务已关闭",nullptr,identity.callsign);
+            }else{
+                char url[128]{};
+                if(fmo_http_start_lan(url,sizeof(url),true)){
+                    web_config_view(url,url);page=fmo::Page::Roll;
+                    if(bsp_lvgl_lock(100)){
+                        fmo_pixel_label_set_text(state_label,"实时点名 · 同Wi-Fi扫码\n保持接收，无需暂停通联");
+                        fmo_pixel_label_set_text(hint_label,"确定返回通联\n菜单再次选择关闭点名");
+                        bsp_lvgl_unlock();
+                    }
+                }else show("点名服务启动失败，请重试",nullptr,identity.callsign);
+            }
+        }
         if(action==fmo::UiAction::PhoneSetup){
+            fmo_http_stop_lan();
+            char url[128]{};
+            if(WifiManager::GetInstance().IsConnected()&&fmo_http_start_lan(url,sizeof(url))){
+                page=fmo::Page::WebConfig;
+                web_config_view(url,url);
+                return fmo::UiAction::None;
+            }
+            fmo_switch_to_wifi_setup();
+            return fmo::UiAction::None;
+        }
+        if(!fmo_http_pause_requested())fmo_http_paused(false);
+        if(fmo_http_pause_requested()&&!talk_requested&&!encoding&&
+           esp_timer_get_time()-last_rx>=3500000&&(!queue||uxQueueMessagesWaiting(queue)==0)){
+            if(book_dirty&&book){
+                if(!fmo::save_contact_book(*book))return fmo::UiAction::None;
+                book_dirty=false;
+            }
+            if(peer_stamps_dirty&&peer_stamps){
+                if(!fmo::save_peer_stamps(*peer_stamps))return fmo::UiAction::None;
+                peer_stamps_dirty=false;
+            }
             talk_requested=false;
             close_mqtt();
             if(!password.empty())sodium_memzero(password.data(),password.size());
             std::string{}.swap(password);std::string{}.swap(uri);std::string{}.swap(error);
             if(aprs>=0){close(aprs);aprs=-1;}
             if(audio){bsp_audio_deinit();audio=capturing=false;}
+            set_realtime_wifi(false);
             if(cache_dirty&&scratch){fmo::save_relay_cache(scratch->servers,time(nullptr));cache_dirty=false;}
-            if(book_dirty&&book){fmo::save_contact_book(*book);book_dirty=false;}
-            if(peer_stamps_dirty&&peer_stamps){fmo::save_peer_stamps(*peer_stamps);peer_stamps_dirty=false;}
             if(peer_meta_dirty&&peer_meta){save_peer_meta_flash(*peer_meta);peer_meta_dirty=false;}
             // Temporarily release reloadable FMO buffers (~46 KB) so HTTPS CRL checks & uploads have ample SRAM.
             book.reset();peers.reset();announcements.reset();inbox.reset();favorites.reset();peer_stamps.reset();peer_meta.reset();custom_stamp.reset();
             if(queue){vQueueDelete(queue);queue=nullptr;}
             assembly=nullptr;
             if(rx_storage){sodium_memzero(rx_storage,kQueueCount*sizeof(Raw)+fmo::kPacketMax);delete[] rx_storage;rx_storage=nullptr;}
-            if(stamp_image_buf){
-                if(bsp_lvgl_lock(150)){stamp_widget_hide();lv_image_cache_drop(&stamp_dsc);bsp_lvgl_unlock();}
+            if(stamp_image_buf&&bsp_lvgl_lock(150)){
+                stamp_widget_hide();
+                if(stamp_image)lv_image_set_src(stamp_image,nullptr);
+                lv_image_cache_drop(&stamp_dsc);
                 delete[] stamp_image_buf;stamp_image_buf=nullptr;stamp_dsc={};
+                bsp_lvgl_unlock();
             }
             auto restore_fmo_buffers=[&](){
                 constexpr size_t kRxBytes=kQueueCount*sizeof(Raw)+fmo::kPacketMax;
@@ -1159,41 +1387,32 @@ void run(void *){
                         stamp_dsc.data=stamp_image_buf;
                     }
                 }
-                if(!book){book.reset(new(std::nothrow) fmo::ContactBook);if(book)fmo::load_contact_book(book.get());}
+                if(!book){book.reset(new(std::nothrow) fmo::ContactBook);book_writable=book&&fmo::load_contact_book(book.get())!=fmo::BookLoad::Unavailable;}
                 if(!peers)peers.reset(new(std::nothrow) fmo::PeerEvents);
                 if(!inbox)inbox.reset(new(std::nothrow) fmo::AprsInbox);
                 if(!announcements)announcements.reset(new(std::nothrow) fmo::Announcements);
-                if(!favorites){favorites.reset(new(std::nothrow) fmo::Favorites);if(favorites)fmo::load_favorites(favorites.get());}
-                if(!peer_stamps){peer_stamps.reset(new(std::nothrow) fmo::PeerStamps);if(peer_stamps)fmo::load_peer_stamps(peer_stamps.get());}
+                if(!favorites){favorites.reset(new(std::nothrow) fmo::Favorites);favorites_writable=favorites&&fmo::load_favorites(favorites.get())!=fmo::FavoritesLoad::Unavailable;}
+                if(!peer_stamps){peer_stamps.reset(new(std::nothrow) fmo::PeerStamps);peer_stamps_writable=peer_stamps&&fmo::load_peer_stamps(peer_stamps.get())!=fmo::StampLoad::Unavailable;}
                 if(!peer_meta){peer_meta.reset(new(std::nothrow) fmo::PeerMetaCache);if(peer_meta)load_peer_meta_flash(peer_meta.get());}
             };
-            char lan_url[96]{};
-            if(WifiManager::GetInstance().IsConnected()&&fmo_http_start_lan(lan_url,sizeof(lan_url))){
-                const std::string ip=WifiManager::GetInstance().GetIpAddress();
-                char short_url[64]{};
-                std::snprintf(short_url,sizeof(short_url),"http://%s/fmo",ip.c_str());
-                page=fmo::Page::WebConfig;
-                back_requested=false;switch_requested=false;previous_requested=0;next_requested=0;
-                web_config_view(lan_url,short_url);
-                bool open_global=false;
-                while(!stop_requested&&page==fmo::Page::WebConfig){
-                    fmo_keep_awake();
-                    if(back_requested.exchange(false)||switch_requested.exchange(false))break;
-                    if(previous_requested.exchange(0)>0){open_global=true;break;}
-                    next_requested.exchange(0);
-                    if(!WifiManager::GetInstance().IsConnected())break;
-                    ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(250));
-                }
-                for(int w=0;fmo_http_busy()&&w<3000;w+=50)vTaskDelay(pdMS_TO_TICKS(50));
-                fmo_http_stop_lan();
-                if(open_global){
-                    fmo_switch_to_wifi_setup();
-                    return fmo::UiAction::None;
-                }
-                if(stop_requested)return fmo::UiAction::None;
+            {
+                fmo_http_paused(true);
+                // A phone request owns this pause. Stop waits for its bounded
+                // operation to finish before any buffer can be restored.
+                while(fmo_http_pause_requested())
+                    ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(50));
                 // Hide QR before re-allocating FMO buffers so heap stays unfragmented.
                 if(bsp_lvgl_lock(150)){qr_widget_hide();bsp_lvgl_unlock();}
                 restore_fmo_buffers();
+                talk_requested=false;ptt_released=false;
+                if(!queue){stop_requested=true;normal_view();show("通联缓冲恢复失败，请重新打开FMO");}
+                fmo_http_paused(false);
+                {
+                    std::unique_ptr<fmo::CloudArchive> cloud(new(std::nothrow) fmo::CloudArchive);
+                    if(cloud&&fmo::load_cloud_working(cloud.get())==fmo::CloudLoad::Ready){
+                        if(peer_stamps_writable&&peer_stamps)fmo::merge_cloud_styles(*cloud,peer_stamps.get());
+                    }
+                }
                 // Hot-reload settings modified from the phone browser without rebooting or dropping Wi-Fi.
                 fmo::load_beep_config(&beep_cfg);
                 if(fmo::load_stamp_config(&stamp_cfg)!=fmo::StampLoad::Unavailable&&stamp_cfg.custom_present){
@@ -1206,11 +1425,19 @@ void run(void *){
                 compat_tx=fmo::compat_tx_enabled();
                 const uint32_t reload_now=static_cast<uint32_t>(time(nullptr));
                 fmo::load_relay_cache(&servers,reload_now);
-                normal_view();
+                if(page==fmo::Page::WebConfig){
+                    char url[128]{};
+                    if(fmo_http_start_lan(url,sizeof(url)))web_config_view(url,url);
+                }
                 return fmo::UiAction::PhoneSetup;
             }
-            fmo_switch_to_wifi_setup();
-            return fmo::UiAction::None;
+        }
+        if(!fmo_http_busy()&&settings_revision!=fmo_http_revision()){
+            settings_revision=fmo_http_revision();
+            fmo::load_beep_config(&beep_cfg);
+            fmo::load_stamp_config(&stamp_cfg);
+            fmo::load_broadcast_config(&broadcast);
+            compat_tx=fmo::compat_tx_enabled();
         }
 #endif
         if(action==fmo::UiAction::SaveStamp){
@@ -1253,7 +1480,7 @@ void run(void *){
             const bool next=!compat_tx;
             const bool ok=fmo::set_compat_tx_enabled(next);
             if(ok)compat_tx=next;
-            const char *msg=ok?(next?"兼容模式：已开启\n发射去P-前缀(裸呼号)":"兼容模式：已关闭\n发射使用证书原呼号"):"保存失败，请重试";
+            const char *msg=ok?(next?"兼容模式：已开启\n发射使用P.呼号前缀":"兼容模式：已关闭\n发射使用P-呼号前缀"):"保存失败，请重试";
             if(bsp_lvgl_lock(100)){if(screen)fmo_pixel_label_set_text(state_label,msg);bsp_lvgl_unlock();}
             return fmo::UiAction::None;
         }
@@ -1281,6 +1508,7 @@ void run(void *){
     fmo::load_relay_cache(&servers,time(nullptr));
     auto &relays=servers.relays;auto &count=servers.count;auto &index=servers.index;
     auto &selected=scratch->selected;selected={};bool has_selected=fmo::load_relay(&selected);
+    if(identity.user_json.empty()){selected=fmo::builtin_relay();has_selected=true;}
     if(has_selected){
         const int refreshed=servers.refresh_saved_relay(selected,time(nullptr));
         if(refreshed>=0)index=refreshed;
@@ -1300,7 +1528,9 @@ void run(void *){
     const int decoder_bytes=opus_decoder_get_size(1),encoder_bytes=opus_encoder_get_size(1);
     if(decoder_bytes<=0||encoder_bytes<=0||static_cast<size_t>(std::max(decoder_bytes,encoder_bytes))>audio_workspace::kAuxBytes){wait_for_exit("语音编解码内存不足","可使用菜单查看记录或配网");cleanup();running=false;vTaskSuspend(nullptr);return;}
     auto *decoder=reinterpret_cast<OpusDecoder *>(audio_workspace::aux());auto *encoder=reinterpret_cast<OpusEncoder *>(audio_workspace::aux());
-    bool encoding=false,decoder_ready=false,ptt_preempted=false,rx_ui_active=false;uint32_t stream_begin=0,last_uid=0,last_stream=0,rx_timer_sec=UINT32_MAX;int64_t last_rx=0,rx_stream_start=0,tx_start=0,next_connect=0,next_aprs=0,last_ui=0,audio_active_us=0,aprs_last_poll=0;unsigned aprs_server=0;int64_t next_manual_discovery=0;
+    bool decoder_ready=false,ptt_preempted=false,rx_ui_active=false;uint32_t stream_begin=0,last_uid=0,last_stream=0,rx_timer_sec=UINT32_MAX;int64_t rx_stream_start=0,tx_start=0,next_connect=0,next_aprs=0,last_ui=0,audio_active_us=0,aprs_last_poll=0;unsigned aprs_server=0;int64_t next_manual_discovery=0;
+    fmo::RetryBackoff mqtt_retry,aprs_retry;
+    bool network_was_up=true;
     bool aprs_login_sent=false,aprs_ack=false,aprs_verified=false;int64_t aprs_opened=0,aprs_last_data=0,last_broadcast[2]={-60000000,-60000000};
     struct RxHudSnapshot { uint32_t uid=0,server_uid=0; uint8_t smeter=0,codec=0; char callsign[13]{}; } rx_hud_snap{};
     uint32_t favorite_on_connect_until=0;
@@ -1369,6 +1599,11 @@ void run(void *){
     };
     auto refresh_idle_main_ui=[&](){
         if(page!=fmo::Page::Main)return;
+        if(dm_session.state()!=fmo::DmState::Idle){
+            show(dm_session.state()==fmo::DmState::Active?"私呼接通 · 长按确定讲话":"正在私呼 · 等待友台",
+                 dm_session.call(),identity.callsign);
+            ui_apply_hero_meta("私呼",nullptr,"菜单 → 结束私呼");return;
+        }
         show(has_selected?mqtt_connection_message(mqtt_connection.load()):aprs>=0?"等待服务器签名广播":"服务器发现服务连接中",nullptr,current_speaker[0]?current_speaker:identity.callsign);
         if(has_selected)show_relay(selected,servers,time(nullptr));
         const char *foot_l=!has_selected?"等待选台":(fmo::is_builtin_relay(selected)?"内置兜底":(fmo::is_official_interop_relay(selected.callsign)?"官方互通":(fmo::is_own_relay(selected.callsign,identity.callsign)?"我的中继":"PASS中继")));
@@ -1506,13 +1741,53 @@ void run(void *){
         show(state_buf,nullptr,pkt.callsign[0]?pkt.callsign:current_speaker);
         ui_apply_hero_meta(foot_l,foot_r,meta_line);
     };
+    auto consume_dm=[&](Raw &incoming)->bool{
+        if(!incoming.direct)return dm_session.state()!=fmo::DmState::Idle;
+        fmo::DmHello hello;
+        const auto control=fmo::dm_control(incoming.data,incoming.size,&hello);
+        if(control==fmo::DmControl::Bye){
+            if(dm_session.state()!=fmo::DmState::Idle){
+                dm_session.stop();talk_requested=false;show("对方结束私呼，返回频道",nullptr,identity.callsign);
+            }
+            return true;
+        }
+        if(control==fmo::DmControl::Hello){
+            bool reply=false;
+            if(!mqtt_mutelist.is_muted(hello.call)&&dm_session.hello(hello,esp_timer_get_time(),&reply)){
+                if(reply&&!send_dm_control(identity)){dm_session.stop();return true;}
+                talk_requested=false;normal_view();show("私呼接通 · 长按确定讲话",dm_session.call(),identity.callsign);
+            }
+            return true;
+        }
+        fmo::Packet voice;
+        if(!fmo::parse_packet(incoming.data,incoming.size,&voice)||
+           !dm_session.voice(voice.uid,fmo::bare_callsign(voice.callsign),esp_timer_get_time()))return true;
+        return false;
+    };
+#ifdef ESP_PLATFORM
+    wake_socket.open();
+#endif
     while(!stop_requested){
+#ifdef ESP_PLATFORM
+        // Maintenance must run while FMO owns the foreground too. Host
+        // sentinel state notifications are intentionally suppressed there.
+        fmo_http_poll_crls(WifiManager::GetInstance().HasStationIp());
+        fmo_http_poll_sync(WifiManager::GetInstance().HasStationIp(),
+                           !talk_requested&&!encoding&&esp_timer_get_time()-last_rx>=3500000&&
+                           (!queue||uxQueueMessagesWaiting(queue)==0));
+#endif
+        process_mute_request();
         const int64_t now=esp_timer_get_time();
         // Free expired slots before processing broadcasts, including when full.
         // The active MQTT relay is kept separately; pruning never drops a call.
         if(servers.prune(time(nullptr))){cache_dirty=true;if(page==fmo::Page::Favorites)favorites_view(favorites.get(),servers,nav.favorite_index,favorites_writable);if(page==fmo::Page::Servers)server_list_view(servers,time(nullptr),favorites.get());if(has_selected)show_relay(selected,servers,time(nullptr));}
         if(peers&&peers->prune(time(nullptr))&&page==fmo::Page::Peers)peers_view(peers.get(),nav.peer_index);
         const auto action=service_controls();
+        if(dm_session.expired(now)||(!connected&&dm_session.state()!=fmo::DmState::Idle)){
+            send_dm_control(identity,true);dm_session.stop();talk_requested=false;
+            normal_view();show("私呼超时或断线，返回频道",nullptr,identity.callsign);
+        }
+        if(dm_session.state()==fmo::DmState::Calling)talk_requested=false;
         if(stop_requested)break;
         if(main_needs_refresh.exchange(false)&&page==fmo::Page::Main){
             if(rx_ui_active&&now-last_rx<1000000&&rx_hud_snap.callsign[0]){
@@ -1549,6 +1824,7 @@ void run(void *){
             if(fmo::load_relay(&reloaded)){selected=reloaded;has_selected=true;}
             else {selected=fmo::builtin_relay();has_selected=true;}
             next_connect=0;next_aprs=0;last_ui=0;
+            decoder_ready=false;last_uid=last_stream=0;
             show("正在重连中继",selected.name[0]?selected.name:selected.host,identity.callsign);
             show_relay(selected,servers,time(nullptr));
         }
@@ -1562,6 +1838,7 @@ void run(void *){
             normal_view();show("正在连接内置中继",selected.name,identity.callsign);show_relay(selected,servers,time(nullptr));
         }
         if(action==fmo::UiAction::Connect&&count){
+            if(identity.user_json.empty()){show("此中继需要有效证书",nullptr,identity.callsign);continue;}
             favorite_on_connect_until=0;
             if(servers.expires[index]&&servers.expires[index]<=uint64_t(time(nullptr))){normal_view();show("服务器信息过期，等待更新");}
             else {
@@ -1593,9 +1870,14 @@ void run(void *){
             }
             broadcast_view(beacon,broadcast.grid,message);
         }
-        if(!WifiManager::GetInstance().IsConnected()){talk_requested=false;close_mqtt();if(aprs>=0){close(aprs);aprs=-1;}if(audio)bsp_audio_deinit();audio=capturing=encoding=decoder_ready=false;last_uid=last_stream=0;current_speaker[0]=0;show("网络未连接");ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(1000));continue;}
+        if(!WifiManager::GetInstance().IsConnected()){network_was_up=false;talk_requested=false;close_mqtt();if(aprs>=0){close(aprs);aprs=-1;}if(audio)bsp_audio_deinit();audio=capturing=encoding=decoder_ready=false;last_uid=last_stream=0;current_speaker[0]=0;show("网络未连接");ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(1000));continue;}
+        if(!network_was_up){network_was_up=true;next_connect=next_aprs=0;mqtt_retry.reset();aprs_retry.reset();}
+        if(!next_connect)mqtt_retry.reset();
+        if(!next_aprs)aprs_retry.reset();
+        if(connected)mqtt_retry.reset();
+        if(aprs_ack)aprs_retry.reset();
         if(aprs>=0&&((!aprs_ack&&now-aprs_opened>15000000)||now-aprs_last_data>90000000)){ESP_LOGW("fmo","APRS socket timeout (ack=%d), reconnecting",aprs_ack?1:0);close(aprs);aprs=-1;aprs_verified=false;}
-        if(aprs_capable&&now>=next_aprs&&aprs<0&&!talk_requested&&now-last_rx>=1500000){const char *aprs_host=(aprs_server++%2)?"rotate.aprs2.net":"china.aprs2.net";aprs=open_aprs(aprs_host);ESP_LOGI("fmo","APRS connect %s -> fd=%d",aprs_host,aprs);next_aprs=now+30000000;aprs_opened=aprs_last_data=esp_timer_get_time();aprs_login_sent=aprs_ack=aprs_verified=false;line_bytes=0;oversized_line=false;}
+        if(aprs_capable&&now>=next_aprs&&aprs<0&&!talk_requested&&now-last_rx>=1500000){const char *aprs_host=(aprs_server++%2)?"rotate.aprs2.net":"china.aprs2.net";aprs=open_aprs(aprs_host);ESP_LOGI("fmo","APRS connect %s -> fd=%d",aprs_host,aprs);next_aprs=aprs_retry.next(esp_timer_get_time(),identity.uid^aprs_server);aprs_opened=aprs_last_data=esp_timer_get_time();aprs_login_sent=aprs_ack=aprs_verified=false;line_bytes=0;oversized_line=false;}
         if(aprs>=0&&!talk_requested&&(now-last_rx>=200000||now-aprs_last_poll>=500000)){aprs_last_poll=now;auto *chunk=scratch->chunk;const int n=socket_read(aprs,chunk,sizeof(scratch->chunk));
             if(n==0||n==-1){ESP_LOGW("fmo","APRS closed (n=%d)",n);close(aprs);aprs=-1;}
             else if(n>0){aprs_last_data=now;for(int k=0;k<n;++k){char ch=chunk[k];if(ch=='\n'){
@@ -1609,9 +1891,11 @@ void run(void *){
                         if(peer_meta){
                             fmo::PeerMeta pm{};
                             if(fmo::parse_aprs_peer_meta(line,line_bytes,now_s,&pm)){
-                                peer_meta->remember(pm);
+                                const bool details_changed=peer_meta->remember(pm);
 #ifdef ESP_PLATFORM
-                                peer_meta_dirty=true;
+                                peer_meta_dirty=peer_meta_dirty||details_changed;
+#else
+                                (void)details_changed;
 #endif
                                 if(rx_ui_active&&rx_hud_snap.callsign[0]&&!std::strcmp(fmo::bare_callsign(rx_hud_snap.callsign),pm.callsign)){
                                     const uint32_t sec=now>=rx_stream_start?static_cast<uint32_t>((now-rx_stream_start)/1000000):0u;
@@ -1676,7 +1960,13 @@ void run(void *){
 #endif
         if(cache_dirty&&!talk_requested&&!encoding&&now-last_rx>=2000000&&now>=next_cache_save){if(fmo::save_relay_cache(servers,time(nullptr)))cache_dirty=false;next_cache_save=now+60000000;}
         if((book_dirty||peer_stamps_dirty)&&!talk_requested&&!encoding&&now-last_rx>=2000000&&now>=next_book_save){
-            if(book_dirty&&fmo::save_contact_book(*book))book_dirty=false;
+#ifdef ESP_PLATFORM
+            fmo_http_sync_changed();
+#endif
+            if(book_dirty){
+                if(fmo::save_contact_book(*book))book_dirty=false;
+                else show("章册保存失败 · 将重试",nullptr,identity.callsign);
+            }
             if(peer_stamps_dirty&&peer_stamps&&fmo::save_peer_stamps(*peer_stamps))peer_stamps_dirty=false;
             next_book_save=now+60000000;
         }
@@ -1692,9 +1982,12 @@ void run(void *){
             ESP_LOGI("fmo","MQTT connect %s:%u (auth=%s)",selected.host,static_cast<unsigned>(selected.port),fmo::is_builtin_relay(selected)?"guest-jwt":"sas4");
             const bool started=start_mqtt(identity,secret,selected,&uri,&password);
             if(!started)ESP_LOGW("fmo","MQTT start failed");
-            next_connect=now+30000000;decoder_ready=false;
+            next_connect=mqtt_retry.next(esp_timer_get_time(),identity.uid);decoder_ready=false;
         }
         if(talk_requested&&connected){
+#ifdef ESP_PLATFORM
+            set_realtime_wifi(true);
+#endif
             if(!encoding){if(last_uid&&now-last_rx<1000000){talk_requested=false;show("频道忙，请松开确定键");continue;}
                 if(opus_encoder_init(encoder,8000,1,2048)!=0){talk_requested=false;show("语音编码初始化失败");continue;}
                 // Play v0.6.11 PTT start chirp (1200 Hz, 45 ms) on demand before switching to capture.
@@ -1711,6 +2004,7 @@ void run(void *){
             // Keep receiving routing headers during PTT so an earlier stream can
             // interrupt our transmission. Never mix its PCM with capture.
             for(unsigned drained=0;drained<kQueueCount&&xQueueReceive(queue,&raw,0)==pdTRUE;++drained){
+                if(consume_dm(raw))continue;
                 auto &other=packet;other={};
                 if(fmo::parse_packet(raw.data,raw.size,&other)&&other.uid!=identity.uid&&fmo::route_priority_preempts(other.stream_begin,other.uid,stream_begin,identity.uid)){
                     talk_requested=false;ptt_preempted=true;last_uid=other.uid;last_stream=other.stream_begin;last_rx=now;std::strcpy(current_speaker,other.callsign);show("频道忙，发送已停止",nullptr,current_speaker);break;
@@ -1723,9 +2017,12 @@ void run(void *){
             const int bytes=opus_encode(encoder,pcm,320,encoded,sizeof(scratch->encoded));if(bytes<=0){talk_requested=false;ptt_preempted=true;continue;}
             if(tx_index==1)ESP_LOGI("fmo","PTT first Opus frame=%d B stack_hwm=%u B",bytes,static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
             if(tx_index%25==1){const unsigned sec=static_cast<unsigned>((now-tx_start)/1000000);char timer_buf[24]{};std::snprintf(timer_buf,sizeof(timer_buf),"发射 %u:%02u",sec/60,sec%60);ui_apply_hero_meta(nullptr,timer_buf,nullptr);}
-            const char *tx_call=compat_tx?fmo::bare_callsign(identity.callsign):identity.callsign;
+            char tx_call[13]{};
+            if(!fmo::voice_header_callsign(identity.callsign,compat_tx,tx_call)){talk_requested=false;continue;}
             packet={};packet.vendor=0x1001;packet.uid=identity.uid;std::strcpy(packet.callsign,tx_call);packet.server_uid=selected.uid;packet.stream_begin=stream_begin;packet.timestamp=stream_begin+static_cast<uint32_t>((esp_timer_get_time()-tx_start)/1000);packet.count=1;packet.frames[0]={1,encoded,static_cast<size_t>(bytes),tx_index++};if(!tx_index)tx_index=1;
-            const auto n=fmo::write_packet(outgoing,sizeof(scratch->outgoing),packet);if(!n||esp_mqtt_client_publish(mqtt,"FMO/RAW",reinterpret_cast<const char *>(outgoing),n,0,0)<0){talk_requested=false;ptt_preempted=true;show("发送失败，等待重连");}
+            char topic[32]{};
+            const auto n=fmo::write_packet(outgoing,sizeof(scratch->outgoing),packet);if(!n||esp_mqtt_client_publish(mqtt,voice_tx_topic(topic),reinterpret_cast<const char *>(outgoing),n,0,0)<0){talk_requested=false;ptt_preempted=true;show("发送失败，等待重连");}
+            else dm_session.touch(now);
         }else{
             if(encoding){encoding=false;decoder_ready=false;xQueueReset(queue);}
             if(capturing){bsp_audio_deinit();audio=capturing=false;}
@@ -1734,6 +2031,7 @@ void run(void *){
                 for(unsigned burst=0;burst<4&&!stop_requested&&!talk_requested;++burst){
                     if(burst>0&&xQueueReceive(queue,&raw,0)!=pdTRUE)break;
                     const int64_t rx_now=esp_timer_get_time();
+                    if(consume_dm(raw))continue;
                     packet={};
                     if(!fmo::parse_packet(raw.data,raw.size,&packet)){
                         if(rx_now-last_parse_warn_us>=2000000){
@@ -1751,6 +2049,9 @@ void run(void *){
                         if(mqtt_mutelist.is_muted(packet.callsign))continue;
                         // Half duplex and deterministic route arbitration; stale later streams do not preempt during active speech.
                         if(last_uid&&packet.uid!=last_uid&&rx_now-last_rx<450000&&!fmo::route_priority_preempts(packet.stream_begin,packet.uid,last_stream,last_uid))continue;
+#ifdef ESP_PLATFORM
+                        set_realtime_wifi(true);
+#endif
                         if(!ensure_playback_audio()){show("音频设备不可用");break;}
                         const bool stream_changed=(last_uid!=packet.uid||last_stream!=packet.stream_begin||rx_now-last_rx>=1000000||std::strcmp(current_speaker,packet.callsign)!=0);
                         if(last_uid!=packet.uid||last_stream!=packet.stream_begin)decoder_ready=false;
@@ -1785,6 +2086,11 @@ void run(void *){
                             if(samples>0&&samples<=640&&bsp_audio_write(pcm,samples*sizeof(int16_t))==ESP_OK)played=true;
                         }
                         const uint32_t book_relay_uid=fmo::is_builtin_relay(selected)?fmo::kBuiltinRelayBookUid:selected.uid;
+                        if(played){
+                            const auto *meta=peer_meta?peer_meta->find(packet.callsign):nullptr;
+                            fmo::roll_heard(packet.uid,packet.callsign,packet.stream_begin,time(nullptr),
+                                            meta?meta->frequency:nullptr,meta?meta->rig:nullptr,meta?meta->antenna:nullptr);
+                        }
                         if(played&&book_writable&&book->heard(packet.uid,packet.callsign,book_relay_uid,packet.stream_begin,time(nullptr))){
                             book_dirty=true;
                             const uint32_t sec=rx_now>=rx_stream_start?static_cast<uint32_t>((rx_now-rx_stream_start)/1000000):0u;
@@ -1797,7 +2103,35 @@ void run(void *){
                     ESP_LOGI("fmo","Channel idle 3.5s; powering down codec/PA");
                     bsp_audio_deinit();audio=false;decoder_ready=false;
                 }
-                ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(fmo_screen_is_on()?100:(aprs>=0?250:500)));
+#ifdef ESP_PLATFORM
+                const int64_t wait_now=esp_timer_get_time();
+                set_realtime_wifi(talk_requested||(audio&&wait_now-audio_active_us<3500000));
+                fmo::IdleDeadline deadline(wait_now);
+                if(audio)deadline.include(audio_active_us+3500000);
+                if(dm_session.deadline())deadline.include(dm_session.deadline());
+                {std::lock_guard<std::mutex> lock(mute_request_mutex);
+                 if(mute_request_status==2)deadline.include(mute_request_deadline);}
+                if(has_selected&&!connected)deadline.include(next_connect);
+                if(aprs_capable&&aprs<0)deadline.include(std::max(next_aprs,last_rx+1500000));
+                if(aprs>=0){
+                    deadline.include(aprs_last_data+90000001);
+                    if(!aprs_ack)deadline.include(aprs_opened+15000001);
+                }
+                if(cache_dirty)deadline.include(std::max(next_cache_save,last_rx+2000000));
+                if(book_dirty||peer_stamps_dirty)deadline.include(std::max(next_book_save,last_rx+2000000));
+                if(peer_meta_dirty)deadline.include(std::max(next_peer_meta_save,last_rx+3000000));
+                if(fmo_screen_is_on()||rx_ui_active)deadline.include(std::max(last_ui+1000000,last_rx+1000000));
+                // Avoid a readable APRS backlog spinning during the voice
+                // priority window; service it by the existing 500ms ceiling.
+                const bool aprs_allowed=wait_now-last_rx>=200000||wait_now-aprs_last_poll>=500000;
+                if(!aprs_allowed)deadline.include(std::min(last_rx+200000,aprs_last_poll+500000));
+                if(wake_socket.available()){
+                    if(!ulTaskNotifyTake(pdTRUE,0)&&!talk_requested&&!stop_requested)
+                        wake_socket.wait(aprs_allowed?aprs:-1,deadline.milliseconds());
+                }else ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(std::min<unsigned>(deadline.milliseconds(),aprs>=0?250:500)));
+#else
+                ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(100));
+#endif
             }
             if((fmo_screen_is_on()||rx_ui_active)&&now-last_ui>=1000000&&now-last_rx>=1000000){
                 rx_ui_active=false;
@@ -1859,20 +2193,21 @@ void start(){
     ui_apply_mode(fmo::Page::Main);
     lv_screen_load(screen);bsp_lvgl_unlock();
     if(!audio_workspace::acquire(audio_workspace::Owner::Plugin)){show("音频资源正在使用");return;}
+    workspace_acquired=true;
     constexpr size_t kRxStorageBytes=kQueueCount*sizeof(Raw)+fmo::kPacketMax;
     rx_storage=new(std::nothrow) uint8_t[kRxStorageBytes]();
-    if(!rx_storage){audio_workspace::release(audio_workspace::Owner::Plugin);show("FMO音频内存不足");return;}
+    if(!rx_storage){audio_workspace::release(audio_workspace::Owner::Plugin);workspace_acquired=false;show("FMO音频内存不足");return;}
     queue=xQueueCreateStatic(kQueueCount,sizeof(Raw),rx_storage,&queue_buffer);assembly=rx_storage+kQueueCount*sizeof(Raw);
-    if(!queue){assembly=nullptr;delete[] rx_storage;rx_storage=nullptr;audio_workspace::release(audio_workspace::Owner::Plugin);show("FMO音频队列启动失败");return;}
+    if(!queue){assembly=nullptr;delete[] rx_storage;rx_storage=nullptr;audio_workspace::release(audio_workspace::Owner::Plugin);workspace_acquired=false;show("FMO音频队列启动失败");return;}
     running=true;worker=xTaskCreateStatic(run,"fmo",kStackBytes,nullptr,5,reinterpret_cast<StackType_t *>(audio_workspace::storage),&task_buffer);
-    if(!worker){running=false;vQueueDelete(queue);queue=nullptr;assembly=nullptr;delete[] rx_storage;rx_storage=nullptr;audio_workspace::release(audio_workspace::Owner::Plugin);show("FMO任务启动失败");}
+    if(!worker){running=false;vQueueDelete(queue);queue=nullptr;assembly=nullptr;delete[] rx_storage;rx_storage=nullptr;audio_workspace::release(audio_workspace::Owner::Plugin);workspace_acquired=false;show("FMO任务启动失败");}
 }
-bool prepare_stop(){stop_requested=true;talk_requested=false;if(worker)xTaskNotifyGive(worker);return !running.load();}
+bool prepare_stop(){stop_requested=true;talk_requested=false;wake_worker();return !running.load();}
 void stop(){
     if(!prepare_stop())return;
     if(worker){vTaskDelete(worker);worker=nullptr;}if(queue){vQueueDelete(queue);queue=nullptr;}assembly=nullptr;
     if(rx_storage){sodium_memzero(rx_storage,kQueueCount*sizeof(Raw)+fmo::kPacketMax);delete[] rx_storage;rx_storage=nullptr;}
-    if(audio_workspace::owner.load()==audio_workspace::Owner::Plugin){sodium_memzero(audio_workspace::storage,audio_workspace::kBytes);audio_workspace::release(audio_workspace::Owner::Plugin);}
+    if(workspace_acquired){sodium_memzero(audio_workspace::storage,audio_workspace::kBytes);audio_workspace::release(audio_workspace::Owner::Plugin);workspace_acquired=false;}
     bsp_lvgl_lock(-1);
     qr_widget_hide();
     if(stamp_image_buf)lv_image_cache_drop(&stamp_dsc);
@@ -1913,7 +2248,24 @@ void key(uint8_t button,app_btn_event_t e,uint16_t mv){
     handle_key(button,e,mv);
     // Wake after publishing the request. Offline/setup pages can block between
     // keys instead of polling, and stop requests use the same wake path.
-    if(worker)xTaskNotifyGive(worker);
+    wake_worker();
+}
+}
+namespace fmo {
+bool roll_mute_request(const char *call,bool remove){
+    char normalized[13]{};
+    if(!call)return false;
+    MuteList::normalize(call,std::strlen(call),normalized);
+    if(!normalized[0]||!running||!connected)return false;
+    std::lock_guard<std::mutex> lock(mute_request_mutex);
+    if(mute_request_status==1||mute_request_status==2)return false;
+    std::strcpy(mute_request_call,normalized);mute_request_remove=remove;mute_request_status=1;
+    wake_worker();
+    return true;
+}
+unsigned roll_mutes(char out[32][13],int *status){
+    std::lock_guard<std::mutex> lock(mute_request_mutex);if(status)*status=mute_request_status;
+    return mqtt_mutelist.snapshot(out);
 }
 }
 #ifdef ESP_PLATFORM
@@ -1962,6 +2314,7 @@ const passport_plugin_t kFmoPlugin = {
     .register_http = fmo_http_register,
     .http_busy = fmo_http_busy,
     .on_system_state = fmo_sentinel_on_system_state,
+    .realtime_wifi = [](){return realtime_wifi.load();},
 };
 } // namespace
 

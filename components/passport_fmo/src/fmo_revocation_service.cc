@@ -16,6 +16,11 @@ uint32_t revocation_bind(const Credential &identity){
     tracker.bind(identity);
     return generation;
 }
+SessionRevocation revocation_bound_session_state(uint32_t epoch,uint32_t now){
+    std::lock_guard<std::mutex> lock(revocation_mutex);
+    if(!epoch||epoch!=generation)return SessionRevocation::Reconfigured;
+    return tracker.bound_state(now)==RevocationState::Revoked?SessionRevocation::Revoked:SessionRevocation::Allowed;
+}
 SessionRevocation revocation_session_state(const Credential &identity,uint32_t epoch,uint32_t now){
     std::lock_guard<std::mutex> lock(revocation_mutex);
     if(epoch!=generation||!tracker.matches(identity))return SessionRevocation::Reconfigured;

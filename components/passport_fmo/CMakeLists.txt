@@ -6,6 +6,8 @@ if(CONFIG_PASSPORT_PLUGIN_FMO)
         "src/fmo_crypto.cc"
         "src/fmo_store.cc"
         "src/fmo_book.cc"
+        "src/fmo_book_flash.cc"
+        "src/fmo_keyed_flash.cc"
         "src/fmo_favorites.cc"
         "src/fmo_stamp.cc"
         "src/fmo_beep.cc"
@@ -13,6 +15,10 @@ if(CONFIG_PASSPORT_PLUGIN_FMO)
         "src/fmo_aprs_store.cc"
         "src/fmo_crl_store.cc"
         "src/fmo_revocation_service.cc"
+        "src/fmo_roll.cc"
+        "src/fmo_cloud.cc"
+        "src/fmo_cloud_flash.cc"
+        "src/fmo_gallery.cc"
         "src/fmo_http.cc"
         "src/fmo_sentinel.cc"
         "src/app_fmo.cc"
@@ -45,6 +51,18 @@ idf_component_register(
 )
 
 if(CONFIG_PASSPORT_PLUGIN_FMO AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    # Optimize FMO lifecycle, HTTP and storage together for the 4 MiB app budget.
+    set_property(SOURCE
+        "src/app_fmo.cc"
+        "src/fmo_sentinel.cc"
+        "src/fmo_book.cc"
+        "src/fmo_http.cc"
+        "src/fmo_book_flash.cc"
+        "src/fmo_keyed_flash.cc"
+        "src/fmo_cloud_flash.cc"
+        APPEND PROPERTY COMPILE_OPTIONS "-flto"
+    )
+    idf_build_set_property(LINK_OPTIONS "-flto" APPEND)
     # Standalone FMO mobile config page: gzip at build time (mtime 0, reproducible)
     idf_build_get_property(python PYTHON)
     set(fmo_setup_html "${CMAKE_CURRENT_SOURCE_DIR}/fmo_setup.html")

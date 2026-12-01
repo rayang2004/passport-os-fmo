@@ -18,7 +18,7 @@ FoloToy AI Passport 社区固件 · ESP32-C3 · 8 MB Flash · **16 款应用（�
 
 ## FMO 业余无线电融合插件
 
-本分支在 **Passport OS `v0.2.0-rc.62`** 全部 15 款应用与 5 套主题之上，以零耦合独立组件（`components/passport_fmo/`）完整融合了 **FMO（兼容 FMO Passport v0.6.14）** 网络电台功能：
+本分支在 **Passport OS `v0.2.0-rc.62`** 全部 15 款应用与 5 套主题之上，以独立组件（`components/passport_fmo/`）融合了 **FMO** 网络电台功能。已核对 FMO Passport **v0.6.18**，补齐私呼、云端图鉴及备份恢复、QSL 数据适配、实时点名与管理票据、自动 CRL 刷新。本地功能不加入原版付费或特定授权限制；云端服务认证仍使用真实协议。实机互通验收尚未完成：
 
 | 主机端 FMO 实机演示 | 手机 Web 端局域网直连配置 |
 | :---: | :---: |

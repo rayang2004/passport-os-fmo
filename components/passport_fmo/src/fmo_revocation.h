@@ -63,6 +63,10 @@ public:
     bool restore(CrlLevel level,const Credential &identity,const CrlStatus &verified,uint32_t now){return apply(level,identity,verified,now,true);}
     RevocationState state(const Credential &identity,uint32_t now) const {
         if(!same_user(identity)||now<1700000000u||now>=identity.expires)return RevocationState::Unknown;
+        return bound_state(now);
+    }
+    RevocationState bound_state(uint32_t now) const {
+        if(!bound_||now<1700000000u)return RevocationState::Unknown;
         // Expiry removes a clear assurance, never erases known revocation.
         if(revoked(root_,now)||revoked(user_,now))return RevocationState::Revoked;
         return current(root_,now)&&current(user_,now)?RevocationState::Current:RevocationState::Unknown;
@@ -73,6 +77,8 @@ public:
 enum class SessionRevocation { Allowed, Revoked, Reconfigured };
 uint32_t revocation_bind(const Credential &identity);
 SessionRevocation revocation_session_state(const Credential &identity,uint32_t epoch,uint32_t now);
+// Lightweight background gate. The identity was bound and verified at start.
+SessionRevocation revocation_bound_session_state(uint32_t epoch,uint32_t now);
 uint32_t revocation_minimum(CrlLevel level,const Credential &identity);
 bool revocation_accept(CrlLevel level,const Credential &identity,const CrlStatus &verified,uint32_t now);
 RevocationState revocation_state(const Credential &identity,uint32_t now);

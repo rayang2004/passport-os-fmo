@@ -86,6 +86,16 @@ int main(){
  fail_read=true;assert(load_contact_book(&restored)==BookLoad::Unavailable);fail_read=false;
  fail_write=true;assert(!save_contact_book(book)&&committed==good);fail_write=false;
  fail_commit=true;assert(!save_contact_book(book)&&committed==good);fail_commit=false;
+ // Failed final save retains ownership across worker/app teardown. A new
+ // writer waits for recovery; after retry the durable replay cursor survives.
+ auto deferred=std::make_unique<ContactBook>(book);
+ assert(deferred->heard(1,"BG0TEST",10,250,now+20));
+ fail_commit=true;assert(!finish_contact_book(std::move(deferred)));
+ assert(pending_contact_count()==1&&committed==good);
+ assert(load_contact_book(&restored)==BookLoad::Unavailable);
+ fail_commit=false;assert(retry_contact_book()&&!pending_contact_count());
+ assert(load_contact_book(&restored)==BookLoad::Ready&&restored.contacts[0].last_stream==250);
+ committed=good;
  assert(book.heard(2,"BG0WRAP",9,0xfffffff0u,now));assert(book.heard(2,"BG0WRAP",9,0x10,now+1));
  assert(!book.heard(2,"BG0WRAP",9,0xfffffff0u,now+2));
  assert(book.heard(2,"BG0WRAP",9,0xf0000000u,now+25u*86400));
@@ -94,11 +104,20 @@ int main(){
  assert(book.heard(1,"BG0TEST",9,300,now+30));assert(book.contacts[0].receptions==3);
  book.contacts[0].receptions=0xffffffffu;assert(book.heard(1,"BG0TEST",9,400,now+40)&&book.contacts[0].receptions==0xffffffffu);
  assert(save_contact_book(book)&&load_contact_book(&restored)==BookLoad::Ready&&restored.count==64);
+ bool seen_uid[65]{};uint32_t previous_seen=UINT32_MAX;
  for(unsigned page=0;page<8;++page){assert(contact_status(nullptr,page)==0);Json j(cJSON_Parse(response.c_str()),cJSON_Delete);
   assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j.get(),"contacts_available")));
   assert(cJSON_GetObjectItemCaseSensitive(j.get(),"total")->valueint==64);
   const auto *entries=cJSON_GetObjectItemCaseSensitive(j.get(),"contacts");assert(cJSON_GetArraySize(entries)==8);
-  const auto *first=cJSON_GetArrayItem(entries,0);assert(cJSON_GetObjectItemCaseSensitive(first,"uid")->valueint==int(book.contacts[page*8].uid));
+  const auto *first=cJSON_GetArrayItem(entries,0);
+  if(!page)assert(cJSON_GetObjectItemCaseSensitive(first,"uid")->valueint==2);
+  for(unsigned i=0;i<8;++i){
+   const auto *row=cJSON_GetArrayItem(entries,i);
+   unsigned uid=cJSON_GetObjectItemCaseSensitive(row,"uid")->valueint;
+   uint32_t last=cJSON_GetObjectItemCaseSensitive(row,"last_seen")->valuedouble;
+   assert(uid&&uid<=64&&!seen_uid[uid]&&last<=previous_seen);
+   seen_uid[uid]=true;previous_seen=last;
+  }
   assert(!cJSON_GetObjectItemCaseSensitive(first,"last_stream")&&!cJSON_GetObjectItemCaseSensitive(first,"seed"));
  }
  fail_read=true;contact_status(nullptr,0);fail_read=false;{Json j(cJSON_Parse(response.c_str()),cJSON_Delete);assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(j.get(),"contacts_available"))&&cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(j.get(),"contacts"))==0);}

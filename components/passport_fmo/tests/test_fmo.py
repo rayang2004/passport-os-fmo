@@ -397,7 +397,7 @@ int main(int argc,char **argv){
  assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::None);
  assert(nav.menu_index==0&&relay_label->text.find("> 选择服务器")!=std::string::npos);
  const auto menu_text=relay_label->text;show("live RX","relay","BG0RX");assert(relay_label->text==menu_text);
- key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==17);
+ key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==kMenuSize-1);
  key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==0);
  key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==1);
  key(BSP_BTN_OK,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);
@@ -424,6 +424,9 @@ int main(int argc,char **argv){
  key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==3);
  key(BSP_BTN_OK,BTN_EVT_CLICK,0);auto action=process_controls(nav,catalog,&heard,true);assert(action==fmo::UiAction::PhoneSetup);navigate(action);assert(navigated==APP_ID_WIFI);
  key(BSP_BTN_DOWN,BTN_EVT_LONG,0);process_controls(nav,catalog,&heard,true);assert(page==fmo::Page::Main&&!call_label->hidden);
+ page=fmo::Page::WebConfig;key(BSP_BTN_UP,BTN_EVT_CLICK,0);
+ assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::OpenGlobalSetup);
+ key(BSP_BTN_OK,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(page==fmo::Page::Main);
  key(BSP_BTN_UP,BTN_EVT_LONG,0);assert(mock_volume==5);
  key(BSP_BTN_DOWN,BTN_EVT_LONG,0);assert(mock_volume==0); // Main long Down adjusts volume, never exits.
  catalog.index=0;key(BSP_BTN_UP,BTN_EVT_CLICK,0);assert(page==fmo::Page::Servers);
@@ -442,12 +445,17 @@ int main(int argc,char **argv){
  discovery_retry_view(true);assert(state_label->text=="正在重新连接发现服务");
  normal_view();const auto prior_retry_text=state_label->text;discovery_retry_view(true);assert(state_label->text==prior_retry_text);
  normal_view();key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);
- for(int i=0;i<13;++i)key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);
+ for(unsigned i=0;i<kMenuSize-5;++i)key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);
  key(BSP_BTN_OK,BTN_EVT_CLICK,0);action=process_controls(nav,catalog,&heard,true);assert(action==fmo::UiAction::Exit);navigate(action);assert(navigated==APP_ID_LAUNCHER);
  normal_view();page=fmo::Page::Menu;nav.menu_index=14;switch_requested=true;assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::ConnectBuiltin);
  normal_view();page=fmo::Page::Menu;nav.menu_index=15;switch_requested=true;assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::ToggleSentinel);
  normal_view();page=fmo::Page::Menu;nav.menu_index=16;switch_requested=true;action=process_controls(nav,catalog,&heard,true);assert(action==fmo::UiAction::BackgroundListen);navigated=0;navigate(action);assert(navigated==APP_ID_LAUNCHER);
  normal_view();page=fmo::Page::Menu;nav.menu_index=17;switch_requested=true;assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::ToggleCompat);
+ normal_view();page=fmo::Page::Menu;nav.menu_index=18;switch_requested=true;assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::ToggleRoll);
+ normal_view();page=fmo::Page::Menu;nav.menu_index=19;switch_requested=true;
+ assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::None&&page==fmo::Page::PrivateContacts&&call_label->text=="BG0NEW");
+ switch_requested=true;assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::StartDm);
+ normal_view();page=fmo::Page::Menu;nav.menu_index=20;switch_requested=true;assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::EndDm);
  // Stamp page (menu item 11): preview built-in + custom stamp and save action.
  normal_view();page=fmo::Page::Menu;nav.menu_index=11;switch_requested=true;
  fmo::StampConfig sc{};std::strcpy(sc.style_id,"G003");sc.custom_present=true;uint8_t custom_px[fmo::kStampPixelBytes]{};custom_px[0]=0xFF;
@@ -618,7 +626,9 @@ int main(int argc,char **argv){
    PeerMetaCache pmc{};PeerMeta pm{};
    const std::string pat="BG1XYZ-1>APPASP,TCPIP*:=3957.36NF11618.62EiPAT-1,ST:G003,VER:0.6.14,FREQ:438.5000,RIG:ID-51,QTH:北京,ANT:J型";
    assert(parse_aprs_peer_meta(pat.data(),pat.size(),1800000000,&pm)&&!strcmp(pm.callsign,"BG1XYZ")&&!strcmp(pm.frequency,"438.5000")&&!strcmp(pm.rig,"ID-51")&&!strcmp(pm.qth,"北京")&&!strcmp(pm.antenna,"J型"));
-   pmc.remember(pm);
+   assert(pmc.remember(pm));
+   auto same=pm;same.seen_utc+=60;assert(!pmc.remember(same));
+   assert(pmc.find(pm.callsign)->seen_utc==same.seen_utc);
    const std::string cq="P-BG1XYZ>APFMO4,TCPIP*:=3957.36NF11618.62Ei FMO-V4,CQ,CERT:x,S1032,SIG:y";
    PeerMeta pm2{};assert(parse_aprs_peer_meta(cq.data(),cq.size(),1800000010,&pm2)&&!strcmp(pm2.callsign,"BG1XYZ"));
    pmc.remember(pm2);
@@ -809,11 +819,13 @@ bool mock_stamp_shown=false,mock_stamp_custom=false;unsigned mock_stamp_builtin=
 void stamp_widget_hide(){mock_stamp_shown=false;mock_stamp_custom=false;}
 void stamp_widget_show_builtin(unsigned idx,uint32_t){mock_stamp_shown=true;mock_stamp_custom=false;mock_stamp_builtin=idx;}
 void stamp_widget_show(const uint8_t *,uint32_t){mock_stamp_shown=true;mock_stamp_custom=true;}
+void stamp_widget_try_gallery(const char *){}
 std::atomic<fmo::MqttConnection> mqtt_connection{fmo::MqttConnection::Connecting};
 void ui_apply_mode(fmo::Page,const char * =nullptr){}
 void ui_apply_hero_state(bool,bool,bool,bool){}
 void ui_apply_hero_meta(const char *,const char *,const char *){}
 fmo::NodeConnections mqtt_connections;
+fmo::ServerInfo mqtt_server_info;
 int64_t esp_timer_get_time();
 void close_mqtt(){++mock_mqtt_closed;mqtt_connections.reset();}
 void bsp_audio_deinit(){++mock_audio_closed;}
@@ -845,11 +857,15 @@ int navigated=-1;void app_registry_switch_to(int id){navigated=id;if(mock_worker
 int mock_close(int fd){mock_fd_closed=fd;return 0;}
 #define close mock_close
 '''+production_function('bool restart_discovery(')+'\n'+production_function('void discovery_retry_view(')+'\n'+production_function('void stop_capture(')+'\n'+production_function('void cleanup_session(')+'\n'+production_function('fmo::SessionRevocation reject_revoked_session(')+'\n#undef close\n'+production_function('int decode_radpcm(')+'\n'+production_function('void show(')+'\n'+'\n#define send test_send\n#define select test_select\n'+production_function('bool socket_write(')+'\n#undef send\n#undef select\n#define recv test_recv\n'+production_function('int socket_read(')+'\n#undef recv\n'+production_function('void short_name(')+'\n'+production_function('void station_summary(')+'\n'+production_function('void show_relay(')+'\n'+production_function('const char *discovery_rejection_message(')+'\n'+production_function('void server_list_view(')+'\n'+production_function('void favorites_view(')+'\n'+production_function('__attribute__((noinline)) const char *edit_favorite(')+'\n'+production_function('void normal_view(')+'\n'+app_source[app_source.index('constexpr const char *kMenuItems'):app_source.index('void menu_view(')]+production_function('void menu_view(')+'\n'+production_function('void broadcast_view(')+'\n'+production_function('void stamp_view(')+'\n'+production_function('void beep_view(')+'\n'+production_function('void history_view(')+'\n'+production_function('void peers_view(')+'\n'+production_function('bool receive_peer(')+'\n'+production_function('void announcement_view(')+'\n'+production_function('void message_view(')+'\n'+production_function('void move_announcement(')+'\n'+production_function('__attribute__((noinline)) bool receive_announcement_body(')+'\n'+production_function('bool receive_announcement(')+'\n'+production_function('void volume_view(')+'\n'+production_function('void adjust_volume(')+'\n'+production_function('fmo::UiAction process_controls(')+'\n'+production_function('void navigate(')+'\n'+production_function('void handle_key(')+'\n'+production_function('bool prepare_stop(')+'\n'+production_function('void key(')+'\n'
+prefix=prefix.replace('int mock_mqtt_closed=',production_function('void wake_worker(')+'\nint mock_mqtt_closed=',1)
 boot_prefix=app_source[app_source.index('void run(void *){'):app_source.index('    fmo::load_relay_cache(&servers,time(nullptr));',app_source.index('void run(void *){'))]
-boot_prefix=boot_prefix.replace('void run(void *){','void run_boot(void *){',1)+'    (void)capturing;(void)next_book_save;(void)next_cache_save;(void)aprs_capable;(void)revocation_epoch;(void)peer_stamps_writable;(void)peer_stamps_dirty;cleanup();running=false;vTaskSuspend(nullptr);return;\n}\n'
+boot_prefix=boot_prefix.replace('void run(void *){','void run_boot(void *){',1)+'    (void)capturing;(void)encoding;(void)last_rx;(void)next_book_save;(void)next_cache_save;(void)aprs_capable;(void)revocation_epoch;(void)peer_stamps_writable;(void)peer_stamps_dirty;cleanup();running=false;vTaskSuspend(nullptr);return;\n}\n'
 boot_prefix='\n#define time boot_time\n#define fmo_root_start boot_root.c_str()\n'+boot_prefix+'\n#undef time\n#undef fmo_root_start\n'
 boot_mocks=r'''
 #include <functional>
+#include "fmo_dm.h"
+fmo::DmSession dm_session;
+bool send_dm_control(const fmo::Credential &,bool=false){return false;}
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 void play_local_beep(const fmo::BeepConfig &,bool &,bool,int16_t *){}
@@ -882,14 +898,25 @@ bool save_crl_cache(CrlLevel level,const Credential &identity,const char *root,u
 }
 
 bool public_identity(std::string *pub,Credential *out,std::string *){pub->clear();if(!http_identity_ready)return false;*pub="public";*out=http_identity;return true;}
+bool load_callsign(char out[13]){out[0]=0;return false;}
+bool guest_identity_available(){return false;}
 bool load_relay(Relay *){return false;}
 bool load_broadcast_config(BroadcastConfig *out){*out={};return true;}
 BookLoad load_contact_book(ContactBook *b){b->count=1;b->contacts[0]={3,456,1800000000,1800000010,1,100,"BG0OFF"};return BookLoad::Ready;}
 bool save_contact_book(const ContactBook &){return true;}
+bool finish_contact_book(std::unique_ptr<ContactBook> b){return !b||save_contact_book(*b);}
 bool load_identity(Credential *out,uint8_t *secret,std::string *error){assert(mock_clock_valid);++identity_loads;if(identity_success){*out=boot_identity;memset(secret,0x44,64);loaded_secret=secret;return true;}*error="请申请证书";return false;}
 }
 '''
 http=(root/'components/passport_fmo/src/fmo_http.cc').read_text()
+book_source=(root/'components/passport_fmo/src/fmo_book.cc').read_text()
+book_start=book_source.index('bool contact_book_page(')
+book_open=book_source.index('{',book_start);book_depth=1;book_end=book_open+1
+while book_depth:
+ if book_source[book_end]=='{':book_depth+=1
+ elif book_source[book_end]=='}':book_depth-=1
+ book_end+=1
+boot_mocks+='\nnamespace fmo {\n'+book_source[book_start:book_end]+'\n}\n'
 http_status=http[http.index('esp_err_t status('):http.index('esp_err_t contact_status(')].replace('esp_err_t status(', 'esp_err_t relay_http_status(',1)
 http_prefix=r'''#include "cJSON.h"
 using esp_err_t=int;struct httpd_req_t {};
@@ -919,7 +946,7 @@ def http_function(signature):
   elif http[end]=='}':depth-=1
   end+=1
  return http[start:end]
-crl_http_code='\n'.join(http_function(signature) for signature in ['const char *field(', 'bool provider_crl_url(', 'esp_err_t refresh_crls('])+'\n#undef fmo_root_start\n'
+crl_http_code='\n'.join(http_function(signature) for signature in ['const char *field(', 'bool provider_crl_url(', 'Json crl_report(', 'esp_err_t refresh_crls('])+'\n#undef fmo_root_start\n'
 source=source.replace('int main(int argc,char **argv){',cache_prefix+prefix+boot_mocks+boot_prefix+http_prefix+http_status+crl_http_prefix+crl_http_code+'\n#undef time\nint main(int argc,char **argv){')
 source=source.replace(' sodium_memzero(sk,sizeof(sk));puts(',r'''
  uint8_t adpcm[328]{};adpcm[6]=64;adpcm[7]=1;memset(adpcm+8,0x77,320);int16_t pcm[640];
@@ -969,7 +996,7 @@ source=source.replace(' sodium_memzero(sk,sizeof(sk));puts(',r'''
  stop_requested=false;running=true;mock_clock_valid=false;identity_loads=0;next_requested=previous_requested=0;menu_requested=back_requested=switch_requested=false;normal_view();step=0;
  wait_step=[&](){switch(++step){
   case 1:key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);break;
-  case 2:for(int i=0;i<13;++i)key(BSP_BTN_UP,BTN_EVT_CLICK,0);key(BSP_BTN_OK,BTN_EVT_CLICK,0);break;
+  case 2:for(unsigned i=0;i<kMenuSize-5;++i)key(BSP_BTN_UP,BTN_EVT_CLICK,0);key(BSP_BTN_OK,BTN_EVT_CLICK,0);break;
   default:assert(false);
  }};
  try{run_boot(nullptr);assert(false);}catch(const Parked&){}
@@ -1168,4 +1195,3 @@ with tempfile.TemporaryDirectory(prefix='passport-fmo-') as d:
   tbs+=([456] if kind=='CQ' else ['438.5000',15,'AI Passport','J'])
   tbs+=[now//600];uk.public_key().verify(un64(fields[-1][4:]),cb(tbs))
  print('Independent APRS CQ/BEACON CBOR, complete certificate blob and Ed25519 signature verification: PASS')
-

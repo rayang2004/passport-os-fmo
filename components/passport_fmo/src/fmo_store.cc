@@ -1,10 +1,12 @@
 #include "fmo_store.h"
 #include "fmo_wire.h"
+#include "fmo_aprs.h"
 #include "esp_random.h"
 #include "nvs.h"
 #include <sodium.h>
 #include <cJSON.h>
 #include <ctime>
+#include <cstdio>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -17,12 +19,63 @@ std::mutex mutex;
 constexpr char kNamespace[]="fmo_os";
 bool failure(std::string *out,const char *text){if(out)*out=text;return false;}
 bool read_seed(uint8_t *seed){nvs_handle_t h;size_t n=32;sodium_memzero(seed,32);if(nvs_open(kNamespace,NVS_READONLY,&h)!=ESP_OK)return false;const auto e=nvs_get_blob(h,"seed",seed,&n);nvs_close(h);if(e==ESP_OK&&n==32)return true;sodium_memzero(seed,32);return false;}
+bool read_callsign(char out[13]){
+    nvs_handle_t h;size_t n=13;out[0]=0;
+    if(nvs_open(kNamespace,NVS_READONLY,&h)!=ESP_OK)return false;
+    const auto e=nvs_get_blob(h,"call",out,&n);nvs_close(h);
+    if(e!=ESP_OK||n!=13||out[12]!=0){out[0]=0;return false;}
+    const size_t len=std::strlen(out);
+    if(len<3||len>10){out[0]=0;return false;}
+    for(size_t i=0;i<len;++i)if(!((out[i]>='A'&&out[i]<='Z')||(out[i]>='0'&&out[i]<='9'))){out[0]=0;return false;}
+    return true;
+}
 bool read_cert(const uint8_t pk[32],Credential *c,std::string *error){
     nvs_handle_t h;if(nvs_open(kNamespace,NVS_READONLY,&h)!=ESP_OK)return failure(error,"请先申请设备证书");
     size_t n=0;auto e=nvs_get_blob(h,"cert",nullptr,&n);if(e!=ESP_OK||n>12288||!n){nvs_close(h);return failure(error,"请先申请设备证书");}
     std::vector<uint8_t> data(n);e=nvs_get_blob(h,"cert",data.data(),&n);nvs_close(h);
     return e==ESP_OK&&verify_bundle(data.data(),n,fmo_root_start,pk,time(nullptr),c,error);
 }
+}
+bool load_callsign(char out[13]){
+    if(!out)return false;
+    std::lock_guard<std::mutex> guard(mutex);return read_callsign(out);
+}
+bool guest_identity_available(){
+    std::lock_guard<std::mutex> guard(mutex);
+    nvs_handle_t h;size_t n=0;
+    if(nvs_open(kNamespace,NVS_READONLY,&h)!=ESP_OK)return false;
+    const auto e=nvs_get_blob(h,"cert",nullptr,&n);nvs_close(h);
+    char call[13]{};return e==ESP_ERR_NVS_NOT_FOUND&&read_callsign(call);
+}
+bool save_callsign(const char *call,std::string *error){
+    if(!call)return failure(error,"请填写裸呼号");
+    const size_t len=strnlen(call,13);
+    if(len<3||len>10)return failure(error,"呼号应为3至10位字母数字，不含P-前缀或SSID");
+    char normalized[13]{};
+    for(size_t i=0;i<len;++i){
+        char c=call[i];if(c>='a'&&c<='z')c=c-'a'+'A';
+        if(!((c>='A'&&c<='Z')||(c>='0'&&c<='9')))return failure(error,"请填写不带前缀或SSID的裸呼号");
+        normalized[i]=c;
+    }
+    std::lock_guard<std::mutex> guard(mutex);
+    // An installed certificate locks the callsign, including while expired.
+    nvs_handle_t h;auto e=nvs_open(kNamespace,NVS_READWRITE,&h);
+    if(e!=ESP_OK)return failure(error,"呼号存储不可用");
+    size_t n=0;e=nvs_get_blob(h,"cert",nullptr,&n);
+    if(e!=ESP_ERR_NVS_NOT_FOUND){
+        nvs_close(h);char current[13]{};
+        if(read_callsign(current)&&!std::strcmp(current,normalized))return true;
+        uint8_t seed[32]{},pk[32]{},sk[64]{};Credential cert;
+        if(!read_seed(seed))return failure(error,"已有证书，不能改为另一呼号");
+        crypto_sign_seed_keypair(pk,sk,seed);sodium_memzero(seed,32);sodium_memzero(sk,64);
+        if(!read_cert(pk,&cert,nullptr)||std::strcmp(normalized,bare_callsign(cert.callsign)))
+            return failure(error,"已有证书，不能改为另一呼号");
+        if(nvs_open(kNamespace,NVS_READWRITE,&h)!=ESP_OK)return failure(error,"呼号存储不可用");
+    }
+    e=nvs_set_blob(h,"call",normalized,sizeof(normalized));
+    if(e==ESP_OK)e=nvs_commit(h);
+    nvs_close(h);
+    return e==ESP_OK||failure(error,"呼号保存未确认，请重试");
 }
 bool create_identity(std::string *error){
     std::lock_guard<std::mutex> guard(mutex);uint8_t seed[32];
@@ -39,22 +92,51 @@ bool public_identity(std::string *pub,Credential *c,std::string *error){
     crypto_sign_seed_keypair(pk,sk,seed);sodium_memzero(seed,sizeof(seed));sodium_memzero(sk,sizeof(sk));if(pub)*pub=base64url(pk,32);
     return read_cert(pk,c,error);
 }
+bool make_roll_ticket(uint32_t now,std::string *ticket,std::string *error){
+    if(!ticket||now<1700000000u)return failure(error,"请先完成设备校时");
+    std::lock_guard<std::mutex> guard(mutex);uint8_t seed[32]{},key[64]{},message[104]{};
+    if(!read_seed(seed))return failure(error,"请先初始化FMO身份");
+    crypto_sign_seed_keypair(message,key,seed);sodium_memzero(seed,sizeof(seed));
+    const uint64_t stamp=now;for(unsigned i=0;i<8;++i)message[32+i]=stamp>>(56-i*8);
+    const int result=crypto_sign_detached(message+40,nullptr,message,40,key);sodium_memzero(key,sizeof(key));
+    if(result)return failure(error,"设备签名失败");
+    *ticket=base64url(message,sizeof(message));return true;
+}
 bool import_certificate(const uint8_t *data,size_t n,std::string *error){
     std::lock_guard<std::mutex> guard(mutex);uint8_t seed[32],pk[32],sk[64];
     if(!read_seed(seed))return failure(error,"本机没有设备密钥，请先初始化身份");
     crypto_sign_seed_keypair(pk,sk,seed);sodium_memzero(seed,sizeof(seed));sodium_memzero(sk,sizeof(sk));Credential c;
     if(!verify_bundle(data,n,fmo_root_start,pk,time(nullptr),&c,error))return false;
+    char configured[13]{};
+    if(read_callsign(configured)&&std::strcmp(configured,bare_callsign(c.callsign)))
+        return failure(error,"证书呼号与本机呼号不一致，未导入");
     // Keep only verified public certificates; never retain provider seed/key fields.
     const std::string normalized="["+c.intermediate_json+","+c.user_json+"]";
     nvs_handle_t h;auto e=nvs_open(kNamespace,NVS_READWRITE,&h);if(e!=ESP_OK)return failure(error,"证书存储不可用");
-    e=nvs_set_blob(h,"cert",normalized.data(),normalized.size());if(e==ESP_OK)e=nvs_commit(h);nvs_close(h);
+    e=nvs_set_blob(h,"cert",normalized.data(),normalized.size());
+    if(e==ESP_OK){char call[13]{};std::snprintf(call,sizeof(call),"%s",bare_callsign(c.callsign));e=nvs_set_blob(h,"call",call,sizeof(call));}
+    if(e==ESP_OK)e=nvs_commit(h);
+    nvs_close(h);
     return e==ESP_OK||failure(error,"证书保存未确认，原设备身份未改动");
 }
 bool load_identity(Credential *c,uint8_t sk[64],std::string *error){
     std::lock_guard<std::mutex> guard(mutex);uint8_t seed[32],pk[32];
-    if(!read_seed(seed))return failure(error,"请先在手机设置中申请FMO证书");
+    if(!read_seed(seed)){sodium_memzero(sk,64);return failure(error,"请先在手机设置中创建FMO身份并保存呼号");}
     crypto_sign_seed_keypair(pk,sk,seed);sodium_memzero(seed,sizeof(seed));
     if(read_cert(pk,c,error)) return true;
+    // Only a genuinely absent certificate allows guest mode. Failed reads,
+    // corrupt signatures and expired/revoked certificates cannot downgrade.
+    nvs_handle_t h;size_t n=0;
+    if(nvs_open(kNamespace,NVS_READONLY,&h)==ESP_OK){
+        const auto e=nvs_get_blob(h,"cert",nullptr,&n);nvs_close(h);
+        char call[13]{};
+        if(e==ESP_ERR_NVS_NOT_FOUND&&read_callsign(call)){
+            *c={};std::snprintf(c->callsign,sizeof(c->callsign),"P-%.10s",call);
+            c->uid=crc32(reinterpret_cast<const uint8_t *>(call),std::strlen(call))|0x80000000u;
+            c->expires=UINT32_MAX;std::memcpy(c->fingerprint,pk,32);
+            sodium_memzero(sk,64);if(error)error->clear();return true;
+        }
+    }
     sodium_memzero(sk,64);
     return false;
 }
@@ -113,11 +195,16 @@ bool import_legacy_identity(std::string *error){
     }
     uint8_t legacy_seed[32]{};Credential verified;
     if(!read_legacy_verified(legacy_seed,&verified,error)){sodium_memzero(legacy_seed,sizeof(legacy_seed));return false;}
+    char configured[13]{};
+    if(read_callsign(configured)&&std::strcmp(configured,bare_callsign(verified.callsign))){
+        sodium_memzero(legacy_seed,sizeof(legacy_seed));return failure(error,"原固件证书呼号与本机呼号不一致，未导入");
+    }
     const std::string normalized="["+verified.intermediate_json+","+verified.user_json+"]";
     nvs_handle_t h;auto e=nvs_open(kNamespace,NVS_READWRITE,&h);
     if(e!=ESP_OK){sodium_memzero(legacy_seed,sizeof(legacy_seed));return failure(error,"证书存储不可用");}
     e=nvs_set_blob(h,"seed",legacy_seed,sizeof(legacy_seed));
     if(e==ESP_OK)e=nvs_set_blob(h,"cert",normalized.data(),normalized.size());
+    if(e==ESP_OK){char call[13]{};std::snprintf(call,sizeof(call),"%s",bare_callsign(verified.callsign));e=nvs_set_blob(h,"call",call,sizeof(call));}
     if(e==ESP_OK)e=nvs_commit(h);
     nvs_close(h);
     sodium_memzero(legacy_seed,sizeof(legacy_seed));
@@ -207,6 +294,22 @@ bool set_sentinel_enabled(bool enabled){
     if(!enabled)s_sentinel_armed.store(false,std::memory_order_release);
     return set_sentinel_boot_enabled(enabled);
 }
+bool sentinel_wake_enabled(){
+    std::lock_guard<std::mutex> guard(mutex);
+    nvs_handle_t h;
+    if(nvs_open(kNamespace,NVS_READONLY,&h)!=ESP_OK)return true;
+    uint8_t value=1;size_t n=sizeof(value);
+    const auto e=nvs_get_blob(h,"sentinel_wake",&value,&n);nvs_close(h);
+    return e!=ESP_OK||n!=sizeof(value)||value!=0;
+}
+bool set_sentinel_wake_enabled(bool enabled){
+    std::lock_guard<std::mutex> guard(mutex);
+    nvs_handle_t h;if(nvs_open(kNamespace,NVS_READWRITE,&h)!=ESP_OK)return false;
+    const uint8_t value=enabled?1:0;
+    auto e=nvs_set_blob(h,"sentinel_wake",&value,sizeof(value));
+    if(e==ESP_OK)e=nvs_commit(h);
+    nvs_close(h);return e==ESP_OK;
+}
 bool compat_tx_enabled(){
     std::lock_guard<std::mutex> guard(mutex);
     nvs_handle_t h;
@@ -216,6 +319,21 @@ bool compat_tx_enabled(){
     const auto e=nvs_get_blob(h,"compat_tx",&val,&n);
     nvs_close(h);
     return (e==ESP_OK&&n==sizeof(val))?(val!=0):false;
+}
+bool auto_sync_enabled(){
+    std::lock_guard<std::mutex> guard(mutex);
+    nvs_handle_t h;if(nvs_open(kNamespace,NVS_READONLY,&h)!=ESP_OK)return false;
+    uint8_t value=0;size_t n=1;
+    const auto e=nvs_get_blob(h,"auto_sync",&value,&n);nvs_close(h);
+    return e==ESP_OK&&n==1&&value==1;
+}
+bool set_auto_sync_enabled(bool enabled){
+    std::lock_guard<std::mutex> guard(mutex);
+    nvs_handle_t h;if(nvs_open(kNamespace,NVS_READWRITE,&h)!=ESP_OK)return false;
+    const uint8_t value=enabled?1:0;
+    auto e=nvs_set_blob(h,"auto_sync",&value,1);
+    if(e==ESP_OK)e=nvs_commit(h);
+    nvs_close(h);return e==ESP_OK;
 }
 bool set_compat_tx_enabled(bool enabled){
     std::lock_guard<std::mutex> guard(mutex);

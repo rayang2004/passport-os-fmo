@@ -15,13 +15,16 @@ source=r'''
 #include "fmo_wire.h"
 #include "fmo_crypto.h"
 #include "fmo_aprs.h"
+#include "fmo_dm.h"
 #include <ctime>
 #include <cstdio>
 #include <cassert>
 #include <string>
 #include <vector>
 #include <random>
-struct Raw {uint16_t size;uint8_t data[fmo::kPacketMax];};
+struct Raw {uint16_t size;bool direct=false;uint8_t data[fmo::kPacketMax];};
+std::atomic<uint32_t> mqtt_self_uid{9610003};
+fmo::DmSession dm_session;
 using esp_event_base_t=const char *;
 enum {MQTT_ERROR_TYPE_CONNECTION_REFUSED=1};
 struct MqttError {int error_type=0,connect_return_code=0;};
@@ -29,8 +32,12 @@ struct Event {MqttError *error_handle=nullptr;int client=1;const char *topic=nul
 using esp_mqtt_event_handle_t=Event *;
 enum {MQTT_EVENT_CONNECTED=1,MQTT_EVENT_DISCONNECTED,MQTT_EVENT_ERROR,MQTT_EVENT_DATA};
 std::atomic<bool> connected{false},stop_requested{false},talk_requested{false};
+std::atomic<bool> running{true};
 std::atomic<fmo::MqttConnection> mqtt_connection{fmo::MqttConnection::Connecting};
 fmo::MqttInbox mqtt_inbox;fmo::NodeConnections mqtt_connections;fmo::MuteList mqtt_mutelist;
+std::mutex mute_request_mutex;char mute_request_call[13]{};bool mute_request_remove=false;int mute_request_status=0;
+int64_t mute_request_deadline=0;
+fmo::ServerInfo mqtt_server_info;
 uint8_t storage[fmo::kPacketMax];uint8_t *assembly=storage;int queue=1,mqtt=1,worker=1;
 std::vector<Raw> received;std::vector<std::string> subscriptions;unsigned stopped=0,destroyed=0,worker_wakes=0;
 int esp_mqtt_client_subscribe(int,const char *topic,int){subscriptions.emplace_back(topic);return 0;}
@@ -38,6 +45,10 @@ void esp_mqtt_client_stop(int){++stopped;}void esp_mqtt_client_destroy(int){++de
 void xQueueSend(int,const Raw *raw,int){received.push_back(*raw);}void xQueueReset(int){received.clear();}
 void xTaskNotifyGive(int){++worker_wakes;}
 int64_t mono=100000000;int64_t esp_timer_get_time(){return mono;}
+std::string published_topic,published_payload;
+int esp_mqtt_client_publish(int,const char *topic,const char *data,int n,int,int){
+ published_topic=topic;published_payload.assign(data,n);return 1;
+}
 
 struct esp_mqtt_client_config_t {
  struct {struct {const char *uri=nullptr;} address;} broker;
@@ -66,7 +77,7 @@ int esp_mqtt_client_init(const esp_mqtt_client_config_t *c){
 }
 int esp_mqtt_client_register_event(int,int,void (*)(void *,esp_event_base_t,int32_t,void *),void *){return register_ok?0:-1;}
 int esp_mqtt_client_start(int){return start_ok?0:-1;}
-'''+function('void event(void *')+'\n'+function('void close_mqtt(')+'\n'+function('bool start_mqtt(')+r'''
+'''+function('void cancel_mute_request(')+'\n'+function('void receive_mute_snapshot(')+'\n'+function('void process_mute_request(')+'\n'+function('const char *voice_tx_topic(')+'\n'+function('bool send_dm_control(')+'\n'+function('void event(void *')+'\n'+function('void close_mqtt(')+'\n'+function('bool start_mqtt(')+'\nnamespace fmo {\n'+function('bool roll_mute_request(')+'\n}\n'+r'''
 int main(){
  Event e;
  using State=fmo::MqttConnection;
@@ -75,11 +86,19 @@ int main(){
  event(nullptr,nullptr,MQTT_EVENT_DISCONNECTED,&e);assert(mqtt_connection==State::AuthenticationRejected);
  error.connect_return_code=3;event(nullptr,nullptr,MQTT_EVENT_ERROR,&e);assert(mqtt_connection==State::BrokerRejected);
  e.error_handle=nullptr;event(nullptr,nullptr,MQTT_EVENT_ERROR,&e);assert(mqtt_connection==State::TransportFailed);
- event(nullptr,nullptr,MQTT_EVENT_CONNECTED,&e);assert(mqtt_connection==State::Online);assert(connected&&subscriptions.size()==3&&subscriptions[0]=="FMO/RAW"&&subscriptions[1]=="FMO/REGU/MUTELIST/#"&&subscriptions[2]=="$SYS/brokers/+/stats/connections/count");
+ event(nullptr,nullptr,MQTT_EVENT_CONNECTED,&e);assert(mqtt_connection==State::Online);assert(connected&&subscriptions.size()==5&&subscriptions[0]=="FMO/RAW"&&subscriptions[1]=="FMO/REGU/MUTELIST/#"&&subscriptions[2]=="FMO/SERVER_INFO"&&subscriptions[3]=="FMO/DM/9610003"&&subscriptions[4]=="$SYS/brokers/+/stats/connections/count");
  auto feed=[&](const char *topic,const char *data,int n,int offset,int total){e.topic=topic;e.topic_len=topic?strlen(topic):0;e.data=data;e.data_len=n;e.current_data_offset=offset;e.total_data_len=total;event(nullptr,nullptr,MQTT_EVENT_DATA,&e);};
  uint32_t count=777;assert(!mqtt_connections.read(mono,&count));
  const unsigned wakes_before=worker_wakes;
  feed("FMO/RAW","ab",2,0,4);assert(received.empty()&&worker_wakes==wakes_before);feed(nullptr,"cd",2,2,4);assert(received.size()==1&&worker_wakes==wakes_before+1&&received[0].size==4&&!memcmp(received[0].data,"abcd",4));
+ uint32_t online=0,peak=0;
+ const char info[]={0,3,0,0,1,0};
+ feed("FMO/SERVER_INFO",info,3,0,6);assert(!mqtt_server_info.read(mono,&online,&peak));
+ feed(nullptr,info+3,3,3,6);assert(mqtt_server_info.read(mono,&online,&peak)&&online==3&&peak==256&&received.size()==1);
+ const char invalid_info[]={4,1,0,0,0,8};
+ feed("FMO/SERVER_INFO",invalid_info,6,0,6);assert(mqtt_server_info.read(mono,&online,&peak)&&online==3);
+ feed("FMO/SERVER_INFO",info,5,0,5);assert(mqtt_server_info.read(mono,&online,&peak)&&online==3);
+ assert(!mqtt_server_info.read(mono+120000001,&online,&peak)&&!mqtt_server_info.read(mono-1,&online,&peak));
  const char *topic="$SYS/brokers/emqx@127.0.0.1/stats/connections/count";
  feed(topic,"1",1,0,3);assert(!mqtt_connections.read(mono,&count));feed(nullptr,"23",2,1,3);assert(mqtt_connections.read(mono,&count)&&count==123&&received.size()==1);
  for(const char *bad:{"-1","+1","1.0"," 1","1 ","{}","4294967296","12345678901"}){feed(topic,bad,strlen(bad),0,strlen(bad));assert(mqtt_connections.read(mono,&count)&&count==123&&received.size()==1);}
@@ -96,10 +115,40 @@ int main(){
  stop_requested=true;feed("FMO/RAW","zz",2,0,2);assert(received.size()==2);stop_requested=false;
  feed("FMO/REGU/MUTELIST/BG1BAD","1",1,0,1);assert(mqtt_mutelist.is_muted("BG1BAD")&&mqtt_mutelist.is_muted("P-BG1BAD")&&!mqtt_mutelist.is_muted("BG1OK"));
  feed("FMO/REGU/MUTELIST/BG1BAD","",0,0,0);assert(!mqtt_mutelist.is_muted("BG1BAD"));
- feed("FMO/REGU/MUTELIST/P-BG2BAD","mute",4,0,4);assert(mqtt_mutelist.is_muted("BG2BAD"));
- event(nullptr,nullptr,MQTT_EVENT_DISCONNECTED,&e);assert(!connected&&!mqtt_connections.read(mono,&count)&&!mqtt_mutelist.is_muted("BG2BAD"));
+ feed("FMO/REGU/MUTELIST/P-BG2BAD","mute",4,0,4);assert(mqtt_mutelist.is_muted("BG2BAD")&&mqtt_mutelist.is_muted("P.BG2BAD"));
+ feed("FMO/REGU/MUTELIST","BG3BAD,BG4BAD",13,0,13);assert(mqtt_mutelist.is_muted("BG3BAD")&&mqtt_mutelist.is_muted("BG4BAD")&&!mqtt_mutelist.is_muted("BG2BAD"));
+ feed("FMO/REGU/MUTELIST","bad<script>",11,0,11);assert(mqtt_mutelist.size()==2);
+ strcpy(mute_request_call,"BG5BAD");mute_request_remove=false;mute_request_status=1;process_mute_request();
+ assert(mute_request_status==2&&published_topic=="FMO/REGU/MUTELIST"&&published_payload=="BG3BAD,BG4BAD,BG5BAD");
+ assert(!mqtt_mutelist.is_muted("BG5BAD")); // A queued publish is not broker acceptance.
+ assert(!fmo::roll_mute_request("BG6BAD",false));
+ feed("FMO/REGU/MUTELIST","bad<script>",11,0,11);assert(mute_request_status==2);
+ feed("FMO/REGU/MUTELIST/BG5BAD","1",1,0,1);assert(mute_request_status==2); // Only a full root snapshot confirms.
+ feed("FMO/REGU/MUTELIST",published_payload.c_str(),published_payload.size(),0,published_payload.size());assert(mute_request_status==3);
+ assert(fmo::roll_mute_request("BG5BAD",true));process_mute_request();assert(mute_request_status==2&&published_payload=="BG3BAD,BG4BAD");
+ mono=mute_request_deadline;process_mute_request();assert(mute_request_status==-2);
+ feed("FMO/REGU/MUTELIST",published_payload.c_str(),published_payload.size(),0,published_payload.size());assert(mute_request_status==-2);
+ assert(fmo::roll_mute_request("BG6BAD",false));process_mute_request();assert(mute_request_status==2);
+ event(nullptr,nullptr,MQTT_EVENT_DISCONNECTED,&e);assert(mute_request_status==-1);
+ event(nullptr,nullptr,MQTT_EVENT_CONNECTED,&e);
+ feed("FMO/REGU/MUTELIST","",0,0,0);assert(mqtt_mutelist.size()==0);
+ event(nullptr,nullptr,MQTT_EVENT_DISCONNECTED,&e);assert(!connected&&!mqtt_connections.read(mono,&count)&&!mqtt_mutelist.is_muted("BG2BAD")&&!mqtt_server_info.read(mono,&online,&peak));
  event(nullptr,nullptr,MQTT_EVENT_CONNECTED,&e);assert(!mqtt_connections.read(mono,&count));feed(topic,"9",1,0,1);assert(mqtt_connections.read(mono,&count)&&count==9);
+ const auto before_dm=received.size();
+ feed("FMO/DM/9610004","DMBYE",5,0,5);assert(received.size()==before_dm);
+ feed("FMO/DM/9610003","DMHELLO",7,0,23);
+ feed(nullptr,",9610004,BG0TEST",16,7,23);
+ assert(received.size()==before_dm+1&&received.back().direct&&received.back().size==23);
  mqtt=1;close_mqtt();assert(!connected&&!talk_requested&&stopped==1&&destroyed==1&&received.empty()&&!mqtt_connections.read(mono,&count)&&mqtt_inbox.kind==fmo::MqttKind::None);
+ mqtt=1;connected=true;fmo::Credential dm_identity;dm_identity.uid=9610003;strcpy(dm_identity.callsign,"P-BG0SELF");
+ dm_session.bind(dm_identity.uid);assert(dm_session.start(9610004,"BG0TEST",mono));
+ assert(send_dm_control(dm_identity)&&published_topic=="FMO/DM/9610004"&&published_payload=="DMHELLO,9610003,BG0SELF");
+ char dm_topic[32];assert(!strcmp(voice_tx_topic(dm_topic),"FMO/RAW"));
+ fmo::DmHello hello;hello.uid=9610004;strcpy(hello.call,"BG0TEST");bool reply;
+ assert(dm_session.hello(hello,mono,&reply)&&!reply);
+ assert(!strcmp(voice_tx_topic(dm_topic),"FMO/DM/9610004"));
+ assert(send_dm_control(dm_identity,true)&&published_payload=="DMBYE");
+ close_mqtt();assert(dm_session.state()==fmo::DmState::Idle);
  fmo::Credential identity;strcpy(identity.callsign,"BG0TEST");fmo::Relay relay;strcpy(relay.host,"relay.example.test");relay.port=1883;uint8_t secret[64]{};std::string uri,password;
  assert(start_mqtt(identity,secret,relay,&uri,&password));assert(captured_id=="PASSPORT-BG0TEST"&&captured_user=="BG0TEST"&&captured_password=="signed-proof-fixture"&&captured_uri=="mqtt://relay.example.test:1883");close_mqtt();
  strcpy(identity.callsign,"BG0TEST/P123");assert(start_mqtt(identity,secret,relay,&uri,&password)&&captured_id=="PASSPORT-BG0TEST/P123");close_mqtt();
@@ -122,6 +171,7 @@ int main(){
 }
 '''
 # Host handles are integers; the SDK uses nullable pointer handles.
+source=source.replace('int64_t mono=',function('void wake_worker(')+'\nint64_t mono=',1)
 source=source.replace('mqtt=nullptr','mqtt=0')
 with tempfile.TemporaryDirectory(prefix='passport-fmo-mqtt-') as td:
  p=Path(td);(p/'test.cc').write_text(source)

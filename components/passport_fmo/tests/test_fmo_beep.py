@@ -305,7 +305,7 @@ int main() {{
     builtins = {
         "if","for","while","switch","catch","return","typeof","new","Error","Number","String",
         "Boolean","Array","Object","Math","Date","JSON","Blob","File","FileReader","URL",
-        "Image","Audio","Set","Uint8Array","Int16Array","Float32Array","DataView","ArrayBuffer",
+        "Image","Audio","Set","Map","Uint8Array","Int16Array","Float32Array","DataView","ArrayBuffer",
         "TextEncoder","TextDecoder","URLSearchParams","Promise","Option","AudioContext",
         "OfflineAudioContext","setTimeout","clearTimeout","fetch","encodeURIComponent",
         "decodeURIComponent","parseInt","parseFloat","isNaN","isFinite","atob","btoa",

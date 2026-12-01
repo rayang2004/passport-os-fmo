@@ -10,8 +10,11 @@
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 namespace fmo {
 namespace {
+std::mutex guest_secret_mutex;
+char guest_secret[65]="938eb6723056378f06de33994b026f0f99280f3bbd62e5dae974b6e3db944ba7";
 using Json=std::unique_ptr<cJSON,decltype(&cJSON_Delete)>;
 using Bytes=std::vector<uint8_t>;
 const cJSON *get(const cJSON *o,const char *k){return cJSON_GetObjectItemCaseSensitive(o,k);}
@@ -283,6 +286,29 @@ void mqtt_username_for_relay(const Credential &c,const Relay &r,char out[20]){
     }
     std::snprintf(out,20,"%.12s",c.callsign);
 }
+bool guest_secret_from_notice(const char *notice,size_t size){
+    if(!notice||size>4096)return false;
+    char candidate[65]{};bool found=false;
+    for(size_t at=0;at<size;){
+        size_t end=at;while(end<size&&notice[end]!='\n')++end;
+        size_t stop=end;if(stop>at&&notice[stop-1]=='\r')--stop;
+        if(stop-at>=5&&!std::memcmp(notice+at,"#JWT:",5)){
+            if(found)return false;
+            size_t start=at+5;while(start<stop&&(notice[start]==' '||notice[start]=='\t'))++start;
+            while(stop>start&&(notice[stop-1]==' '||notice[stop-1]=='\t'))--stop;
+            if(stop-start!=64)return false;
+            for(size_t i=0;i<64;++i){
+                const char c=notice[start+i];
+                if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')))return false;
+                candidate[i]=c;
+            }
+            found=true;
+        }
+        at=end+1;
+    }
+    if(!found)return false;
+    std::lock_guard<std::mutex> guard(guest_secret_mutex);std::memcpy(guest_secret,candidate,65);return true;
+}
 bool guest_jwt_password(const Credential &c,uint32_t now,std::string *out){
     if(!out||!callsign(c.callsign))return false;
     const char *bare=bare_callsign(c.callsign);
@@ -301,11 +327,13 @@ bool guest_jwt_password(const Credential &c,uint32_t now,std::string *out){
     }
     if(len<=0||static_cast<size_t>(len)>=sizeof(payload))return false;
     static constexpr char kJwtHeader[]="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
-    static constexpr char kGuestSecret[]="938eb6723056378f06de33994b026f0f99280f3bbd62e5dae974b6e3db944ba7";
     std::string signing_input=std::string(kJwtHeader)+"."+base64url(reinterpret_cast<const uint8_t *>(payload),static_cast<size_t>(len));
     crypto_auth_hmacsha256_state st{};
     uint8_t mac[crypto_auth_hmacsha256_BYTES]{};
-    crypto_auth_hmacsha256_init(&st,reinterpret_cast<const uint8_t *>(kGuestSecret),sizeof(kGuestSecret)-1);
+    {
+        std::lock_guard<std::mutex> guard(guest_secret_mutex);
+        crypto_auth_hmacsha256_init(&st,reinterpret_cast<const uint8_t *>(guest_secret),64);
+    }
     crypto_auth_hmacsha256_update(&st,reinterpret_cast<const uint8_t *>(signing_input.data()),signing_input.size());
     crypto_auth_hmacsha256_final(&st,mac);
     *out=signing_input+"."+base64url(mac,sizeof(mac));

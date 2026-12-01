@@ -52,7 +52,8 @@ struct PeerMetaCache {
     static constexpr unsigned capacity=96;
     PeerMeta entries[capacity]{};
     unsigned count=0;
-    void remember(const PeerMeta &meta);
+    // Updates recency in RAM; returns true only when stored details change.
+    bool remember(const PeerMeta &meta);
     const PeerMeta *find(const char *callsign) const;
 };
 size_t serialize_peer_meta_cache(const PeerMetaCache &cache,uint8_t *out,size_t cap);
