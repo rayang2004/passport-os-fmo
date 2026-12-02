@@ -17,6 +17,41 @@ GitHub（2026-11-14）：当前目录已关联 `https://github.com/manchunx7-bit
 
 ## 最新行为与边界
 
+FMO `v0.6.19` 对齐、单呼来电互通、RFLink `1.0.202` QSO/QSL 互通与实机综合验收（2026-12-02，`0.2.0-rc.62-fmo.19`）：① 按原版 `fmo-passport-v0.6.19.bin` 行为调整单呼（`FMO/DM/<uid>`）订阅策略——连接 SAS 中继后始终订阅本机单呼主题，收到 `DMHELLO` 邀请无需付费授权即可直接接听并定向 PTT，仅主动发起外呼校验 CA 签名授权；② 兼容原版 `v0.6.19` 空网格 264 字节 `FMO/QSO/UID/<uid>` 帧（非空时仍按 RFLink `1.0.202` 严格校验 4/6 位梅登黑德网格），并核对本地 `Link-Generic-v1.0.202+209.apk`（`libapp.so` SHA-256 一致）；③ 同步 `upstream_profile.json` 至 `0.6.19`（Play 1791 rev 7191）、云端信令音清单（`102` 阿豆提示音、`105` KBK定制）、修复 0% 静音底栏折行与 32 位 RISC-V `fmo_stamp.cc` 编译告警；④ 优化中继发现槽位保护：为官方/验签/自建 PASS 中继预留 2 个槽位，并允许新发现节点替换已遭认证拒绝的启发式 `appasp` 槽位，避免外部非 Passport 中继挤占可用中继。Lume 完整主机回归（`tools/test-host.sh`）、仓库规范与隐私检查（`tools/check_repo.py --firmware-fork`）、ESP-IDF 5.5.3 发布配置构建及预算校验全部通过（应用 `4,179,312 / 4,194,304 B`，首块 SRAM 堆 `74,232 / 73,728 B`，合并镜像 `4,244,848 B`）。ESP32-C3 实机仅写 `0x10000` 保留资料升级并完成实测：冷启动与连续运行稳定、既有 NVS/章册/96 条 APRS 友台缓存与自定义尾音完整保留、APRS 发现与公开 PASS 中继（`auth=sas4`）连接/多中继切换/200+ 帧连续 Opus 抄收无异常；抄收记录、我的印章、活跃台站、翻转屏幕、响度均衡、单呼请求、中继 QSO/卡片入口、点名模式、云端 QSL 与局域网 Web 鉴权（无令牌 `403`）均打开及退出正常；FMO 与首页/设置/番茄时钟/随身 AI 语音/城市收音机/小游戏多应用连续切换 `heap_ok=1`、`failures=0`（双机真实单呼与真实中继 ACL 下的 RFLink 双向 QSL 卡片交换仍待两台设备联合验收）。
+
+FMO 云端印章图库测试固件（2026-12-01，`0.2.0-rc.62-fmo.18`）在手机配置页读取原版服务的个人与公共印章清单，按该章的云端版本预览。公开样本 P001 已确认是 104×104 的 RGB565 色彩面加 A8 透明度面，原始字节 CRC32 对应清单版本。Lume 完整主机回归、ESP-IDF 构建及分区、SRAM、镜像校验通过。设备离线缓存、选用、章册显示和真实个人授权待接入或验收。制品位于 `output/fmo-0.6.17-integration/fmo.18/`。
+
+FMO 证书状态测试固件（2026-12-01，`0.2.0-rc.62-fmo.17`）打开手机配置时按原版 0.6.17 的方式，用本机公钥和证书指纹向签发服务查询状态并显示吊销或过期提醒。已过期的本机证书可用经过验签的指纹做诊断查询，仍无法用于中继登录。Lume 完整主机回归、ESP-IDF 构建及分区、SRAM、镜像校验通过，真机证书状态待验证。制品位于 `output/fmo-0.6.17-integration/fmo.17/`。
+
+Link QSO 本地确认记录测试固件（2026-12-01，`0.2.0-rc.62-fmo.16`）区分对端回执与中继确认本机回执，在通联空闲时写入独立存储，保留最近 32 条。手机页扫码查看记录。重复 ACK 不增加记录，写入失败可重试。主机测试覆盖旧 MQTT 回执、卡片发布、记录读取、容量和存储损坏，Lume 完整主机回归、分区、SRAM、镜像校验通过。制品位于 `output/fmo-0.6.17-integration/fmo.16/`。真实中继和双机验收仍待进行。
+
+Link 双向卡片测试固件（2026-12-01，`0.2.0-rc.62-fmo.15`）可在手机页预览并压缩本台 JPEG 至 16 KiB，经设备菜单主动发布。中继确认图片后才提交元数据。收图跨片释放存储互斥锁，卡片相关挂载禁止触发格式化。Lume 完整主机回归与分区、SRAM、镜像校验通过，制品位于 `output/fmo-0.6.17-integration/fmo.15/`。真实中继 ACL 和 Link 与设备双向卡片交换仍待验收。
+
+Link JPEG 接收测试固件（2026-12-01，`0.2.0-rc.62-fmo.14`）可在当前中继完成 QSO 后从设备菜单请求友台卡片。分片写入备用存储，校验主题、UID、呼号、长度、JPEG 尺寸与 SHA-256 后才保存，手机配置页可查看最近一张。完整主机回归及最终相关回归、Lume 镜像校验通过。制品位于 `output/fmo-0.6.17-integration/fmo.14/`。真实中继 ACL 与真机收图待验收，本机 JPEG 发布仍待接入。
+
+Link 中继 QSO 测试固件（2026-12-01，`0.2.0-rc.62-fmo.13`）支持从手机配置页选择启用，默认关闭。通过 SAS 中继订阅本机 264 字节 QSO 主题，按实际收发语音判断通联是否达标，用户手动发送请求或回执。已验证 MQTT 分片、过时和保留消息的过滤、语音队列隔离、完整主机回归和 Lume 镜像布局。制品位于 `output/fmo-0.6.17-integration/fmo.13/`。真实中继的 ACL、双机收发与 Link 卡图仍待验收与集成。
+
+FMO 云端 QSL 菜单测试固件（2026-12-01，`0.2.0-rc.62-fmo.12`）新增设备菜单扫码入口，手机配置页直接定位到原版 QSL 交换区，用户手动打开后才加载云端。网页显示官方 iframe 就绪或超时。Link 1.0.202 APK 的 ARM64 编解码已确认独立的 MQTT 卡片主题与 264 字节 QSO V1 请求／回执格式。主题、字段偏移和分析参考地址已记录在插件上游档案，实际中继的收发与配对确认仍待接入和验收。Lume 完整主机回归和固件校验通过，制品位于 `output/fmo-0.6.17-integration/fmo.12/`。
+
+FMO 后台章册备份测试固件（2026-12-01，`0.2.0-rc.62-fmo.11`）支持用户主动开启设备端空闲备份。通过 HTTPS 取回原记录并合并上传，回读确认后延长检查间隔；开始通联或打开配置时结束备份窗口。本地任务模拟、Lume 完整主机回归及分区、SRAM 校验通过。制品位于 `output/fmo-0.6.17-integration/fmo.11/`。真实账号的自动备份、通联期间的动态内存及抢占行为仍待真机验收。
+
+FMO 云端章册备份测试固件（2026-12-01，`0.2.0-rc.62-fmo.10`）从手机配置页手动合并并上传本机抄收摘要和已知友台印章，写入后回读核对。已用原服务公开响应核实 HTTPS 与浏览器 POST 预检，Lume 完整主机回归和固件分区、SRAM 校验通过。制品位于 `output/fmo-0.6.17-integration/fmo.10/`。真实证书的云端读写待验证，自动备份仍待集成。
+
+FMO 云端章册恢复测试固件（2026-12-01，`0.2.0-rc.62-fmo.9`）通过原服务 HTTPS 恢复抄收记录和友台印章样式，保留设备已有数据。云端记录的 UID 和中继在后续实际抄收时补齐。Lume 完整主机回归及分区、SRAM 校验通过，制品位于 `output/fmo-0.6.17-integration/fmo.9/`。已有云备份的真机恢复与云端上传仍待验证及集成。
+
+FMO 单呼订阅测试固件（2026-12-01，`0.2.0-rc.62-fmo.8`）使用有效设备授权在 SAS 中继连接后自动订阅单呼主题，收到 MQTT SUBACK 才开放单呼。发起后保持等待状态，直到成功播放对端语音。主机回归、Lume 构建、分区及 SRAM 检查通过。制品位于 `output/fmo-0.6.17-integration/fmo.8/`。与原版 0.6.17 的双机单呼仍待验收。
+
+FMO SAS 和原证书诊断测试固件（2026-12-01，`0.2.0-rc.62-fmo.7`）在设备 UID 和证书指纹均与中继所有者身份匹配时使用 SAS `super` 签名角色。配置页区分可迁移的原凭据与只能读取的有效公开证书。独立签名、旧证书验签和 NVS 行为测试通过，Lume 的分区和 SRAM 校验通过。制品位于 `output/fmo-0.6.17-integration/fmo.7/`。实际中继权限及硬件绑定证书换发仍需验收。
+
+FMO 点名禁言管理测试固件（2026-12-01，`0.2.0-rc.62-fmo.6`）支持读取中继广播的完整禁言名单并提交禁言或解除请求。设备防止跨中继提交和本机并发覆盖，点名页在收到中继广播后显示确认。MQTT、HTTP、分区与 SRAM 校验通过。制品位于 `output/fmo-0.6.17-integration/fmo.6/`，带管理权限的实际中继仍待验收。
+
+FMO 审核工作台测试固件（2026-12-01，`0.2.0-rc.62-fmo.5`）在扫码认证的点名页接入设备签票和原 CA 的审核会话换发。云端确认本机审核权限后加载证书及印章工作台。本地签名、吊销门槛和浏览器换票测试通过，Lume 构建及分区、SRAM 检查通过。制品位于 `output/fmo-0.6.17-integration/fmo.5/`，真实审核员账户的云端操作仍待验收。
+
+FMO 单呼授权测试固件（2026-12-01，`0.2.0-rc.62-fmo.4`）通过手机配置页的 CA 状态查询同步签名授权，验证签发机构、设备公钥、单呼权限位和有效期。收到 CA 的授权撤销状态后清除本机授权。Lume 上 ESP-IDF 5.5.3 构建及分区、SRAM 检查通过，制品位于 `output/fmo-0.6.17-integration/fmo.4/`。真实 CA 票据及双机互通仍待验收。
+
+FMO 0.6.17 集成测试固件（2026-11-30，`0.2.0-rc.62-fmo.3`）包含网页 QSL、定向语音 PTT、点名、活跃台站、屏幕翻转、响度均衡及旧证书向未启用本机公钥的换发入口。Lume 使用 ESP-IDF 5.5.3 构建，应用分区占用 4,125,744 / 4,194,304 字节，首段 SRAM 堆 73,792 / 最低要求 73,728 字节。应用镜像、完整镜像与 SHA-256 位于 `output/fmo-0.6.17-integration/`。CA 实际换发、管理票据、单呼和 QSL 双机互通仍需验收，FMO OTA 暂不纳入。
+
+
 息屏后台播放与守听省电优化（2026-11-27，`feature/fmo-plugin`）：在完整保留音乐、电台、播客、听书与 FMO 息屏后台播放/守听能力的前提下落地四项功耗治理：① [main.cc](main/main.cc) `button_task` 改为两阶段自适应采样——息屏且无按键/双击窗口时降至 50 ms（20 Hz），首次检出电压跌落立即切至 12 ms 完成三次去抖，按住及 [ok_gesture.h](main/launcher/ok_gesture.h) 180 ms 双击判定期维持 20 ms；② FMO 前台（[app_fmo.cc](components/passport_fmo/src/app_fmo.cc)）改为按需开启播放链路，频道静默满 3.5 s 自动 `bsp_audio_deinit()` 关闭 ES8311/功放 PA/I2S MCLK 并以任务通知替代高频轮询，电台/播客/听书共用的 [radio_player.cc](main/apps/radio/radio_player.cc) 与网易云 [app_netease.cc](main/apps/netease/app_netease.cc) 在暂停/空闲满 3 s 后同样关闭 codec/PA，且息屏暂停满 3 s 由 [app_registry.cc](main/launcher/app_registry.cc) 将 Wi-Fi 降至 `LOW_POWER`（`MAX_MODEM`）、复播或亮屏即恢复 `BALANCED`；③ FMO 守听插播（[fmo_sentinel.cc](components/passport_fmo/src/fmo_sentinel.cc)、[audio_focus.cc](main/launcher/audio_focus.cc)、[app_registry.cc](main/launcher/app_registry.cc)）不再调用 `keep_awake` 重置全局 60 s 熄屏计时，插播期间保持亮屏展示呼号横幅，插播结束后 5 s 快速熄屏（期间若有实体按键则升级为正常全局超时）；④ 息屏期间（含后台播音频时）[main.cc](main/main.cc) 的 `serial_cmd_task` 统一降至 250 ms、`input_task` 空闲等待放宽至 500 ms，纯视觉定时器（[netease_ui.cc](main/apps/netease/netease_ui.cc)、[radio_ui.cc](main/apps/radio/radio_ui.cc)）息屏直接暂停并在唤醒首帧自动恢复，播客/听书（[app_podcast.cc](main/apps/podcast/app_podcast.cc)、[app_audiobook.cc](main/apps/audiobook/app_audiobook.cc)）息屏播放维持 1 s 后台章节推进/定时检查、息屏暂停放宽至 3 s。Lume 沙箱完整主机回归（`tools/test-host.sh` 含全部 9 项 FMO 插件测试）与 `tools/check_repo.py --firmware-fork` 通过；ESP-IDF 固件构建与真机电流待在具备 IDF 工具链与电流计环境进一步验收。
 
 v0.2.0-rc.62 发布整理（2026-11-25）：合并 PR #3（跨平台编译与 [安全刷机指南](safe-flashing.zh_CN.md)）与 PR #4（首页人像主题化），并升级完成 `0.2.0-rc.62` 候选固件准备与源码推送准备：① 将手机配网页（[phone_setup.html](main/apps/home/phone_setup.html)）改为取景框与「设备实效」并排紧凑布局，GPU 硬件加速平移缩放与双指捏合；② 默认人像风格改为「原图」并升级为 16 位真彩 RGB565（`PT37`，`28,160` B，首页流式单缓冲 `26,496` B，跳过双边平滑与 15 色量化分层），5 套单色主题继续使用 `PT36` 与「点阵 / 平涂 / 平涂＋点阵」质感；③ 版本号升为 `0.2.0-rc.62`（[CMakeLists.txt](CMakeLists.txt)），补充 [rc.62 发布说明](release-rc62.md) 与中英文 README 的 15 应用 / 5 主题说明。同代码前序提交（`a347d33`）已在 COM3 实机完成 8 MiB 备份、`0x10000` 保留数据升级、全片回读 `NON_APP_BYTE_PRESERVATION: PASS` 及启动/热点/堆验收（`heap_ok=1`、`failures=0`）。

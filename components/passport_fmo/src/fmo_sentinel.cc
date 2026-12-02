@@ -1,3 +1,4 @@
+#include "fmo_rx_loudness.h"
 #include "fmo_sentinel.h"
 
 #ifdef ESP_PLATFORM
@@ -328,6 +329,8 @@ void breakin_task(void *) {
         bsp_audio_deinit();
     } else {
         bsp_audio_set_volume(100);
+        const bool rx_loudness = fmo::rx_loudness_enabled();
+        fmo::RxLoudness rx_gain;
         uint32_t last_uid = 0;
         uint32_t last_stream = 0;
         int64_t last_rx_us = esp_timer_get_time();
@@ -347,6 +350,7 @@ void breakin_task(void *) {
             }
             if (last_uid != f.uid || last_stream != f.stream_begin) {
                 decoder_ready = false;
+                rx_gain.reset();
                 last_uid = f.uid;
                 last_stream = f.stream_begin;
                 std::snprintf(speaker, sizeof(speaker), "%.12s", f.callsign);
@@ -363,6 +367,7 @@ void breakin_task(void *) {
                 decoder_ready = false;
             }
             if (samples > 0 && samples <= 640) {
+                if (rx_loudness) rx_gain.process(pcm, samples);
                 if (bsp_audio_write(pcm, static_cast<size_t>(samples) * sizeof(int16_t)) == ESP_OK) {
                     ++frames_played;
                 }

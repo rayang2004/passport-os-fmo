@@ -125,6 +125,52 @@ bool unbase64(const char *s,uint8_t *out,size_t cap,size_t *n){
         if(sodium_base642bin(out,cap,s,std::strlen(s),nullptr,n,nullptr,variant)==0)return true;
     return false;
 }
+Entitlement verify_entitlement(const uint8_t *ticket,size_t size,const Credential &identity,uint32_t now){
+    constexpr uint32_t issuer=9610002; // FMO Passport entitlement issuer.
+    constexpr size_t signed_size=48;
+    if(!ticket||size!=kEntitlementBytes||now<1700000000u||!identity.uid||
+       now>=identity.expires||std::memcmp(ticket,"FMOE",4)||ticket[4]!=1||
+       !(ticket[5]&0x07))return {};
+    const auto le32=[](const uint8_t *p){
+        return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);
+    };
+    if(le32(ticket+12)!=issuer)return {};
+    const unsigned days=ticket[6]|(unsigned(ticket[7])<<8);
+    const uint32_t issued=le32(ticket+8);
+    if(days>3650||issued>now||(days&&!issued))return {};
+    const uint32_t expires=days?std::min<uint64_t>(uint64_t(issued)+uint64_t(days)*86400u,identity.expires):identity.expires;
+    if(now>=expires)return {};
+    Json user(cJSON_Parse(identity.user_json.c_str()),cJSON_Delete);
+    Json intermediate(cJSON_Parse(identity.intermediate_json.c_str()),cJSON_Delete);
+    uint8_t device_pk[32],issuer_pk[32];
+    uint32_t serial=0;
+    if(!num(intermediate.get(),"sn",&serial)||serial!=issuer||
+       !decode_field(get(intermediate.get(),"subject"),"publicKey",issuer_pk,32)||
+       !decode_field(get(user.get(),"subject"),"publicKey",device_pk,32)||
+       sodium_memcmp(ticket+16,device_pk,32)||
+       crypto_sign_verify_detached(ticket+signed_size,ticket,signed_size,issuer_pk))return {};
+    return {expires,ticket[5]};
+}
+bool make_migration_proof(const uint8_t old_secret[64],const uint8_t new_public[32],
+                          const char *call,uint32_t now,MigrationProof *out){
+    if(out)*out={};
+    uint8_t old_public[32],signature[64];
+    if(!out||!old_secret||!new_public||!callsign(call)||now<1577836800||
+       crypto_sign_ed25519_sk_to_pk(old_public,old_secret)||
+       sodium_is_zero(new_public,32)||!sodium_memcmp(old_public,new_public,32))return false;
+    MigrationProof proof;
+    proof.old_pk=base64url(old_public,32);
+    proof.new_pk=base64url(new_public,32);
+    proof.call=call;
+    proof.timestamp=std::to_string(now);
+    const std::string message="FMO-CERT-MIGRATE-V1|"+proof.old_pk+"|"+proof.new_pk+
+                              "|"+proof.call+"|"+proof.timestamp;
+    if(crypto_sign_detached(signature,nullptr,reinterpret_cast<const uint8_t *>(message.data()),
+                            message.size(),old_secret))return false;
+    proof.signature=base64url(signature,sizeof(signature));
+    *out=std::move(proof);
+    return true;
+}
 static bool verify_bundle_impl(const uint8_t *data,size_t size,const char *root_json,const uint8_t pk[32],uint32_t now,Credential *out,std::string *error,uint8_t *intermediate_fingerprint){
     auto fail=[&](const char *s){if(error)*error=s;return false;};
     if(!data||!out||!root_json||size>12288||now<1700000000u)return fail("证书数据无效或设备尚未校时");
@@ -227,14 +273,38 @@ bool verify_root_crl(const uint8_t *data,size_t size,const Credential &identity,
                      uint32_t now,uint32_t minimum_number,CrlStatus *status,Bytes *proof){
     return verify_crl(data,size,identity,root_json,now,minimum_number,status,true,proof);
 }
+bool make_admin_ticket(const Credential &identity,const uint8_t secret[64],uint64_t now,std::string *out){
+    if(!out)return false;
+    out->clear();
+    if(!secret||!identity.uid||now<1700000000u||now>=identity.expires||
+       sodium_is_zero(identity.fingerprint,sizeof(identity.fingerprint)))return false;
+    Json user(cJSON_Parse(identity.user_json.c_str()),cJSON_Delete);
+    uint8_t cert_key[32],signing_key[32];
+    if(!decode_field(get(user.get(),"subject"),"publicKey",cert_key,sizeof(cert_key))||
+       crypto_sign_ed25519_sk_to_pk(signing_key,secret)||
+       sodium_memcmp(cert_key,signing_key,sizeof(cert_key)))return false;
+
+    // FMO Passport 0.6.17 signs the 32-byte canonical certificate fingerprint
+    // followed by the 8-byte big-endian UNIX timestamp.
+    constexpr size_t signed_size=40;
+    uint8_t ticket[signed_size+crypto_sign_BYTES];
+    std::memcpy(ticket,identity.fingerprint,sizeof(identity.fingerprint));
+    for(unsigned i=0;i<8;++i)ticket[32+i]=static_cast<uint8_t>(now>>(56-8*i));
+    if(crypto_sign_detached(ticket+signed_size,nullptr,ticket,signed_size,secret))return false;
+    *out=base64url(ticket,sizeof(ticket));
+    return true;
+}
 bool auth_password(const Credential &c,const uint8_t sk[64],const Relay &r,uint32_t now,std::string *out){
     if(!out||!callsign(c.callsign)||!callsign(r.callsign)||!r.host[0]||!r.port||!r.uid||now<1700000000u||now>=c.expires)return false;
-    Bytes b;prefix(b,12,"serverAuthorizerReqHttp");integer(b,r.uid);string(b,r.callsign);integer(b,r.uid);string(b,"user");string(b,r.host);integer(b,r.port);binary(b,r.fingerprint,32);integer(b,now);binary(b,c.fingerprint,32);
+    const bool owner=c.uid==r.uid&&!sodium_is_zero(c.fingerprint,sizeof(c.fingerprint))&&
+                     !sodium_memcmp(c.fingerprint,r.fingerprint,sizeof(c.fingerprint));
+    const char *role=owner?"super":"user";
+    Bytes b;prefix(b,12,"serverAuthorizerReqHttp");integer(b,r.uid);string(b,r.callsign);integer(b,r.uid);string(b,role);string(b,r.host);integer(b,r.port);binary(b,r.fingerprint,32);integer(b,now);binary(b,c.fingerprint,32);
     uint8_t sig[64];if(crypto_sign_detached(sig,nullptr,b.data(),b.size(),sk))return false;
     Json root(cJSON_CreateObject(),cJSON_Delete);auto *package=cJSON_AddObjectToObject(root.get(),"certPackage");
     auto *user=cJSON_Parse(c.user_json.c_str()),*inter=cJSON_Parse(c.intermediate_json.c_str());if(!user||!inter){cJSON_Delete(user);cJSON_Delete(inter);return false;}
     cJSON_AddItemToObject(package,"intermediateCert",inter);cJSON_AddItemToObject(package,"userCert",user);
-    cJSON_AddStringToObject(root.get(),"targetCallsign",r.callsign);cJSON_AddNumberToObject(root.get(),"targetUID",r.uid);cJSON_AddStringToObject(root.get(),"role","user");cJSON_AddStringToObject(root.get(),"targetUrl",r.host);cJSON_AddNumberToObject(root.get(),"targetPort",r.port);cJSON_AddStringToObject(root.get(),"serverFingerprint",base64url(r.fingerprint,32).c_str());cJSON_AddNumberToObject(root.get(),"timestamp",now);
+    cJSON_AddStringToObject(root.get(),"targetCallsign",r.callsign);cJSON_AddNumberToObject(root.get(),"targetUID",r.uid);cJSON_AddStringToObject(root.get(),"role",role);cJSON_AddStringToObject(root.get(),"targetUrl",r.host);cJSON_AddNumberToObject(root.get(),"targetPort",r.port);cJSON_AddStringToObject(root.get(),"serverFingerprint",base64url(r.fingerprint,32).c_str());cJSON_AddNumberToObject(root.get(),"timestamp",now);
     cJSON_AddStringToObject(cJSON_AddObjectToObject(root.get(),"proof"),"signature",base64url(sig,64).c_str());const auto json=print(root.get());if(json.empty())return false;*out=base64url(reinterpret_cast<const uint8_t *>(json.data()),json.size());return true;
 }
 Relay builtin_relay(){

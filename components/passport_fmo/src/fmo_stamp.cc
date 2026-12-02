@@ -12,6 +12,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -563,6 +564,211 @@ bool clear_custom_stamp_image(StampConfig *cfg) {
     }
     if (cfg) *cfg = current;
     return true;
+}
+
+bool cloud_stamp_id(const char *id) {
+    return id&&strnlen(id,5)==4&&stamp_style_valid(id)&&stamp_builtin_index(id)<0;
+}
+
+bool cloud_stamp_revision(const char *catalog,const char *id,bool selectable,uint32_t &revision) {
+    if(!catalog||!cloud_stamp_id(id))return false;
+    bool listed=false,allowed=false,found=false;
+    uint32_t crc=0;
+    for(std::string_view lines(catalog);!lines.empty();){
+        const auto end=lines.find('\n');
+        auto line=lines.substr(0,end);
+        lines.remove_prefix(end==line.npos?line.size():end+1);
+        if(!line.empty()&&line.back()=='\r')line.remove_suffix(1);
+        const auto eq=line.find('=');
+        if(eq==line.npos)continue;
+        const auto key=line.substr(0,eq);
+        if(key!="all"&&key!="mine"&&key!="pub"&&key!="rev")continue;
+        for(auto rest=line.substr(eq+1);!rest.empty();){
+            const auto comma=rest.find(',');
+            const auto item=rest.substr(0,comma);
+            rest.remove_prefix(comma==rest.npos?item.size():comma+1);
+            if(key!="rev"){
+                if(item==id){
+                    if(key=="all")listed=true;
+                    else allowed=true;
+                }
+                continue;
+            }
+            if(item.size()<5||item.substr(0,4)!=id||item[4]!=':')continue;
+            if(found||item.size()<6||item.size()>13)return false;
+            for(char digit:item.substr(5)){
+                if(digit>='A'&&digit<='F')digit+=32;
+                if(digit>='0'&&digit<='9')crc=(crc<<4)|(digit-'0');
+                else if(digit>='a'&&digit<='f')crc=(crc<<4)|(digit-'a'+10);
+                else return false;
+            }
+            found=true;
+        }
+    }
+    if(!found||!listed||(selectable&&!allowed))return false;
+    revision=crc;
+    return true;
+}
+
+namespace {
+std::mutex cloud_stamp_mutex;
+constexpr unsigned kCloudSlots=13; // Twelve images and one slot for committing a replacement.
+constexpr unsigned kCloudHeader=24;
+constexpr char kCloudTemp[]=FMO_STAMP_BASE "/fmo-cloud.tmp";
+struct CloudSlot {char id[5]{};uint32_t seq=0,crc=0,bytes=0;};
+
+std::string cloud_slot_path(unsigned slot) {
+    return FMO_STAMP_BASE "/fmo-g-" + std::to_string(slot) + ".bin";
+}
+bool cloud_size(size_t n){return n==kCloudStampMaskBytes||n==kCloudStampColorBytes;}
+bool cloud_newer(uint32_t a,uint32_t b){return a&&(!b||int32_t(a-b)>0);}
+
+CloudSlot cloud_header(FILE *file) {
+    uint8_t header[kCloudHeader]{};
+    CloudSlot out{};
+    if(!file||fread(header,1,sizeof(header),file)!=sizeof(header)||std::memcmp(header,"FGC1",4)||
+       get32(header+20)!=crc32(header,20))return {};
+    std::memcpy(out.id,header+4,4);
+    out.seq=get32(header+8);out.crc=get32(header+12);out.bytes=get32(header+16);
+    return cloud_stamp_id(out.id)&&out.seq&&cloud_size(out.bytes)?out:CloudSlot{};
+}
+bool cloud_payload(FILE *file,const CloudSlot &slot,uint8_t *pixels) {
+    uint8_t block[512];
+    uint32_t crc=0xffffffffu;
+    for(size_t at=0;at<slot.bytes;){
+        const size_t count=std::min<size_t>(sizeof(block),slot.bytes-at);
+        uint8_t *out=pixels?pixels+at:block;
+        if(fread(out,1,count,file)!=count)return false;
+        crc=crc32_update(crc,out,count);
+        at+=count;
+    }
+    return ~crc==slot.crc&&fgetc(file)==EOF&&!ferror(file);
+}
+bool scan_cloud_slots(std::array<CloudSlot,kCloudSlots> &slots) {
+    for(unsigned i=0;i<slots.size();++i){
+        auto *file=fopen(cloud_slot_path(i).c_str(),"rb");
+        if(!file&&errno!=ENOENT)return false;
+        if(file){slots[i]=cloud_header(file);fclose(file);}
+    }
+    return true;
+}
+}
+
+bool cache_cloud_stamp(const char *id,uint32_t revision,const char *protected_id,ReadCloudStamp read,void *context) {
+    if(!cloud_stamp_id(id)||!read)return false;
+    std::lock_guard<std::mutex> lock(cloud_stamp_mutex);
+    std::array<CloudSlot,kCloudSlots> slots{};
+    struct Temp {
+        FILE *file=nullptr;
+        bool pending=false;
+        ~Temp(){
+            if(!pending||fmo_storage_acquire(false)!=ESP_OK)return;
+            StorageRelease release;
+            if(file)fclose(file);
+            unlink(kCloudTemp);
+        }
+    } temp;
+    unsigned spare=kCloudSlots,oldest=kCloudSlots,duplicate=kCloudSlots;
+    uint32_t newest=0;
+    unsigned occupied=0;
+    {
+        if(fmo_storage_acquire(false)!=ESP_OK)return false;
+        StorageRelease release;
+        if(!scan_cloud_slots(slots))return false;
+        uint8_t header[kCloudHeader]{};
+        for(unsigned i=0;i<slots.size();++i){
+            const auto &slot=slots[i];
+            if(!slot.seq){spare=i;continue;}
+            ++occupied;
+            if(cloud_newer(slot.seq,newest))newest=slot.seq;
+            if(!std::strcmp(slot.id,id)){
+                duplicate=i;
+                if(slot.crc==revision){
+                    auto *file=fopen(cloud_slot_path(i).c_str(),"rb");
+                    if(file){
+                        const auto found=cloud_header(file);
+                        const bool valid=found.seq&&cloud_payload(file,found,nullptr);
+                        fclose(file);
+                        if(valid)return true;
+                    }
+                }
+            }
+            if((!protected_id||std::strcmp(slot.id,protected_id))&&
+               (oldest==kCloudSlots||cloud_newer(slots[oldest].seq,slot.seq)))oldest=i;
+        }
+        if(spare==kCloudSlots&&oldest==kCloudSlots)return false;
+        temp.file=fopen(kCloudTemp,"wb+");
+        if(!temp.file)return false;
+        temp.pending=true;
+        if(fwrite(header,1,sizeof(header),temp.file)!=sizeof(header))return false;
+    }
+    size_t used=0;
+    uint32_t crc=0xffffffffu;
+    uint8_t block[512];
+    for(;;){
+        const int n=read(context,block,sizeof(block));
+        if(n<0||size_t(n)>sizeof(block)||size_t(n)>kCloudStampColorBytes-used)return false;
+        if(!n)break;
+        crc=crc32_update(crc,block,n);
+        if(fmo_storage_acquire(false)!=ESP_OK)return false;
+        StorageRelease release;
+        if(fwrite(block,1,n,temp.file)!=size_t(n))return false;
+        used+=n;
+    }
+    if(!cloud_size(used)||~crc!=revision||fmo_storage_acquire(false)!=ESP_OK)return false;
+    StorageRelease release;
+    uint8_t header[kCloudHeader]{};
+    std::memcpy(header,"FGC1",4);
+    std::memcpy(header+4,id,4);
+    const uint32_t next=newest+1;
+    put32(header+8,next?next:1);
+    put32(header+12,revision);
+    put32(header+16,used);
+    put32(header+20,crc32(header,20));
+    if(fseek(temp.file,0,SEEK_SET)||fwrite(header,1,sizeof(header),temp.file)!=sizeof(header)||
+       fflush(temp.file)||fsync(fileno(temp.file))||fseek(temp.file,0,SEEK_SET))return false;
+    const auto verified=cloud_header(temp.file);
+    if(!verified.seq||!cloud_payload(temp.file,verified,nullptr))return false;
+    const auto closed=fclose(temp.file);
+    temp.file=nullptr;
+    if(closed)return false;
+
+    const unsigned target=spare<kCloudSlots?spare:oldest;
+    const auto path=cloud_slot_path(target);
+    if(unlink(path.c_str())&&errno!=ENOENT)return false;
+    if(rename(kCloudTemp,path.c_str()))return false;
+    temp.pending=false;
+    if(duplicate<kCloudSlots){
+        for(unsigned i=0;i<slots.size();++i)
+            if(i!=target&&!std::strcmp(slots[i].id,id))unlink(cloud_slot_path(i).c_str());
+    }else if(occupied>=kCloudSlots-1&&oldest<kCloudSlots&&oldest!=target){
+        unlink(cloud_slot_path(oldest).c_str());
+    }
+    return true;
+}
+
+size_t load_cloud_stamp(const char *id,uint8_t *pixels) {
+    if(!pixels||!cloud_stamp_id(id))return 0;
+    std::unique_lock<std::mutex> lock(cloud_stamp_mutex,std::try_to_lock);
+    if(!lock.owns_lock()||fmo_storage_acquire(false)!=ESP_OK)return 0;
+    StorageRelease release;
+    std::array<CloudSlot,kCloudSlots> slots{};
+    if(!scan_cloud_slots(slots))return 0;
+    for(;;){
+        unsigned newest=kCloudSlots;
+        for(unsigned i=0;i<slots.size();++i)
+            if(!std::strcmp(slots[i].id,id)&&
+               (newest==kCloudSlots||cloud_newer(slots[i].seq,slots[newest].seq)))newest=i;
+        if(newest==kCloudSlots)return 0;
+        auto *file=fopen(cloud_slot_path(newest).c_str(),"rb");
+        if(file){
+            const auto slot=cloud_header(file);
+            const bool valid=slot.seq&&cloud_payload(file,slot,pixels);
+            fclose(file);
+            if(valid)return slot.bytes;
+        }
+        slots[newest]={};
+    }
 }
 
 const char *PeerStamps::find(const char *callsign) const {

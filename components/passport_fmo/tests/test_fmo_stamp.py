@@ -48,6 +48,7 @@ harness = r'''
 #include "fmo_beep.h"
 #include "fmo_wire.h"
 #include "fmo_store.h"
+#include "fmo_revocation.h"
 #include "fmo_favorites.h"
 #include "fmo_aprs.h"
 #include "fmo_crypto.h"
@@ -57,6 +58,7 @@ harness = r'''
 #include <cstring>
 #include <ctime>
 #include <fstream>
+time_t test_fmo_store_now=1800000000;
 #include <map>
 #include <string>
 #include <vector>
@@ -82,6 +84,11 @@ static bool g_storage_locked = false;
 static bool g_storage_fail = false;
 static bool g_stamp_metadata_write_fail = false;
 static bool g_last_init_blank = false;
+static bool g_legacy_revoked = false;
+
+fmo::RevocationState fmo::revocation_state(const Credential &,uint32_t) {
+    return g_legacy_revoked ? RevocationState::Revoked : RevocationState::Unknown;
+}
 
 extern "C" {
 void esp_fill_random(void *buf, size_t len) {
@@ -148,6 +155,13 @@ static std::string read_file_str(const char *path) {
 
 int main(int argc, char **argv) {
     assert(argc == 6 && sodium_init() >= 0);
+    assert(!fmo::display_flip_enabled() && !fmo::rx_loudness_enabled());
+    assert(fmo::set_rx_loudness_enabled(true) && fmo::rx_loudness_enabled());
+    assert(!fmo::display_flip_enabled());
+    const bool previous_compat = fmo::compat_tx_enabled();
+    assert(fmo::set_display_flip_enabled(true) && fmo::display_flip_enabled());
+    assert(fmo::compat_tx_enabled() == previous_compat);
+    assert(fmo::set_display_flip_enabled(false) && !fmo::display_flip_enabled());
     std::string base = argv[1];
     std::string root_json = read_file_str(argv[2]);
     std::string inter_json = read_file_str(argv[3]);
@@ -155,6 +169,47 @@ int main(int argc, char **argv) {
     std::string station_line = read_file_str(argv[5]);
     assert(root_json.size() < sizeof(fmo_root_start));
     strcpy(fmo_root_start, root_json.c_str());
+
+    {
+        using namespace fmo;
+        const char *catalog="mine=C089\r\npub=P001\r\nall=P001,P002,C089\r\nrev=P001:29b66577,P002:7,C089:ff001234\r\n";
+        uint32_t revision=0;
+        assert(cloud_stamp_revision(catalog,"P001",true,revision)&&revision==0x29b66577u);
+        assert(!cloud_stamp_revision(catalog,"P002",true,revision));
+        assert(cloud_stamp_revision(catalog,"P002",false,revision)&&revision==7);
+        assert(!cloud_stamp_revision("all=P001\npub=P001\nrev=P001:1,P001:2\n","P001",true,revision));
+        assert(!cloud_stamp_id("G003")&&!cloud_stamp_id("../x"));
+        struct Source {const std::vector<uint8_t> &pixels;size_t offset=0;};
+        const auto read=[](void *ptr,uint8_t *dst,size_t cap){
+            assert(!g_storage_locked);
+            auto &src=*static_cast<Source *>(ptr);
+            const size_t n=std::min(cap,src.pixels.size()-src.offset);
+            memcpy(dst,src.pixels.data()+src.offset,n);
+            src.offset+=n;
+            return static_cast<int>(n);
+        };
+        const auto install=[&](const char *id,const std::vector<uint8_t> &image,uint32_t crc){
+            Source source{image};
+            return cache_cloud_stamp(id,crc,"P001",read,&source);
+        };
+        std::vector<uint8_t> color(kCloudStampColorBytes,0x9b),mask(kCloudStampMaskBytes,0x24);
+        std::vector<uint8_t> loaded(kCloudStampColorBytes);
+        const uint32_t color_crc=crc32(color.data(),color.size()),mask_crc=crc32(mask.data(),mask.size());
+        assert(install("P001",color,color_crc)&&!g_last_init_blank);
+        assert(load_cloud_stamp("P001",loaded.data())==color.size()&&loaded==color);
+        assert(!install("P001",mask,color_crc^1u));
+        assert(load_cloud_stamp("P001",loaded.data())==color.size()&&loaded==color);
+        assert(install("P001",mask,mask_crc));
+        assert(load_cloud_stamp("P001",loaded.data())==mask.size()&&!memcmp(loaded.data(),mask.data(),mask.size()));
+        for(unsigned i=1;i<=14;++i){
+            char id[5];snprintf(id,sizeof(id),"C%03u",i);
+            assert(install(id,mask,mask_crc));
+        }
+        assert(load_cloud_stamp("P001",loaded.data())==mask.size());
+        assert(load_cloud_stamp("C001",loaded.data())==0);
+        assert(load_cloud_stamp("C014",loaded.data())==mask.size());
+        puts("Cloud stamp: manifest bounds and authorization, chunked storage without network lock, formats, CRC rollback, cache eviction and active protection PASS");
+    }
 
     {
         fmo::BeepConfig cfg;
@@ -320,6 +375,22 @@ int main(int argc, char **argv) {
     std::string lcall; uint32_t luid = 0;
     assert(fmo::legacy_identity_available(&lcall, &luid) && lcall == "P-BG0TST" && luid == 9610123);
     std::string err;
+    bool public_only=true;
+    assert(fmo::legacy_identity_available(&lcall,&luid,&public_only)&&!public_only);
+    g_nvs["fmo_cred"].erase("seed");
+    assert(fmo::legacy_identity_available(&lcall,&luid,&public_only)&&public_only);
+    assert(lcall=="P-BG0TST"&&luid==9610123);
+    assert(!fmo::legacy_identity_available(nullptr,nullptr));
+    const auto signed_legacy_user=g_nvs["fmo_cred"]["user"];
+    auto changed_user=user_json;
+    changed_user.replace(changed_user.find("P-BG0TST"),8,"P-BG1TST");
+    g_nvs["fmo_cred"]["user"].assign(changed_user.begin(),changed_user.end());
+    g_nvs["fmo_cred"]["user"].push_back(0);
+    assert(!fmo::legacy_identity_available(&lcall,&luid,&public_only)&&!public_only);
+    g_nvs["fmo_cred"]["user"]=signed_legacy_user;
+    assert(!fmo::import_legacy_identity(&err));
+    assert(!g_nvs["fmo_os"].count("cert"));
+    g_nvs["fmo_cred"]["seed"]=legacy_seed;
     assert(fmo::import_legacy_identity(&err));
     assert(!g_legacy_write_attempted); // fmo_cred was NEVER opened READWRITE!
     // Second import refuses to overwrite existing valid fmo_os cert.
@@ -335,6 +406,66 @@ int main(int argc, char **argv) {
     fmo::Relay discovered{}; uint32_t until = 0; fmo::StationStatus st{};
     assert(fmo::station_announcement(station_line.data(), station_line.size(), loaded_cred, fmo_root_start, 1800000000, &discovered, &until, &st));
     assert(discovered.uid == 9610200 && !strcmp(discovered.callsign, "P-BG0SRV") && st.online == 8 && st.peak == 50);
+    // CA reissue changes only the plug-in's public cert after verifying the
+    // pending device key and the original callsign.
+    fmo::MigrationProof proof;
+    assert(!fmo::prepare_legacy_migration(&proof,&err));
+    const auto original=g_nvs["fmo_cred"];
+    g_nvs["fmo_os"].erase("seed");
+    g_nvs["fmo_os"].erase("cert");
+    assert(fmo::create_identity(&err));
+    g_legacy_revoked=true;
+    assert(!fmo::prepare_legacy_migration(&proof,&err));
+    g_legacy_revoked=false;
+    assert(fmo::prepare_legacy_migration(&proof,&err)&&proof.call=="P-BG0TST"&&proof.old_pk!=proof.new_pk);
+    const auto renewed=read_file_str((std::string(argv[4])+".migrated").c_str());
+    const auto wrong_call=read_file_str((std::string(argv[4])+".wrong-call").c_str());
+    const auto bytes=[](const std::string &str){return reinterpret_cast<const uint8_t *>(str.data());};
+    assert(!fmo::import_migrated_certificate(bytes(wrong_call),wrong_call.size(),proof,&err));
+    auto broken=renewed;
+    broken.replace(broken.find("P-BG0TST"),8,"P-BG1TST");
+    assert(!fmo::import_migrated_certificate(bytes(broken),broken.size(),proof,&err));
+    auto wrong_target=proof;
+    wrong_target.new_pk=proof.old_pk;
+    assert(!fmo::import_migrated_certificate(bytes(renewed),renewed.size(),wrong_target,&err));
+    assert(!g_nvs["fmo_os"].count("cert"));
+    assert(fmo::import_migrated_certificate(bytes(renewed),renewed.size(),proof,&err));
+    assert(fmo::import_migrated_certificate(bytes(renewed),renewed.size(),proof,&err));
+    std::string active_pk;
+    assert(fmo::public_identity(&active_pk,&loaded_cred,&err)&&active_pk==proof.new_pk&&loaded_cred.uid==9610123);
+    assert(!g_legacy_write_attempted&&g_nvs["fmo_cred"]==original);
+    puts("FMO CA reissue: real verification, revoked source, key/callsign binding, idempotent import and legacy NVS preservation PASS");
+    // Replace or clear the independently signed entitlement without touching the certificate.
+    const auto entitled_chain=read_file_str((std::string(argv[4])+".ent-chain").c_str());
+    assert(fmo::import_certificate(bytes(entitled_chain),entitled_chain.size(),&err));
+    assert(fmo::public_identity(&active_pk,&loaded_cred,&err));
+    const auto expected_fp=fmo::base64url(loaded_cred.fingerprint,sizeof(loaded_cred.fingerprint));
+    std::string expired_fp;
+    fmo::Credential expired;
+    test_fmo_store_now=loaded_cred.expires;
+    assert(!fmo::public_identity(&active_pk,&expired,&err,&expired_fp));
+    assert(active_pk==proof.new_pk&&expired_fp==expected_fp&&expired.uid==0);
+    uint8_t expired_secret[64]{};
+    assert(!fmo::load_identity(&expired,expired_secret,&err));
+    assert(sodium_is_zero(expired_secret,sizeof(expired_secret)));
+    const auto signed_bundle=g_nvs["fmo_os"]["cert"];
+    auto damaged=std::string(signed_bundle.begin(),signed_bundle.end());
+    damaged.replace(damaged.find("P-BG0TST"),8,"P-BG1TST");
+    g_nvs["fmo_os"]["cert"].assign(damaged.begin(),damaged.end());
+    assert(!fmo::public_identity(&active_pk,&expired,&err,&expired_fp)&&expired_fp.empty());
+    g_nvs["fmo_os"]["cert"]=signed_bundle;
+    test_fmo_store_now=1800000000;
+    const auto direct=read_file_str((std::string(argv[4])+".ent-direct").c_str());
+    const auto stamp_only=read_file_str((std::string(argv[4])+".ent-stamp").c_str());
+    assert(fmo::store_direct_call_entitlement(loaded_cred,direct.c_str(),1800000000));
+    assert(fmo::load_direct_call_entitlement(loaded_cred,1800000000)==loaded_cred.expires);
+    assert(!fmo::store_direct_call_entitlement(loaded_cred,"invalid",1800000000));
+    assert(fmo::load_direct_call_entitlement(loaded_cred,1800000000)==loaded_cred.expires);
+    assert(fmo::store_direct_call_entitlement(loaded_cred,stamp_only.c_str(),1800000000));
+    assert(!fmo::load_direct_call_entitlement(loaded_cred,1800000000));
+    assert(fmo::store_direct_call_entitlement(loaded_cred,nullptr,1800000000));
+    assert(!g_nvs["fmo_os"].count("ent_dm")&&g_nvs["fmo_os"].count("cert"));
+    puts("FMOE storage: bad token preserves grant, valid replacement drops feature, revocation leaves certificate intact PASS");
     sodium_memzero(sk, sizeof(sk));
     puts("FMO stamp dual-bank/raster/peers, favorites, read-only fmo_cred import, P- APRS and APPASP station: PASS");
     return 0;
@@ -387,11 +518,32 @@ void esp_fill_random(void *buf, size_t len);
     (p / 'root.json').write_text(json.dumps(r_cert))
     (p / 'inter.json').write_text(json.dumps(i_cert))
     (p / 'user.json').write_text(json.dumps(u_cert))
+    for suffix, call in [('migrated', 'P-BG0TST'), ('wrong-call', 'P-BG9TST')]:
+        target = pk(key(0x5A))
+        subject = dict(callsign=call, uid=9610123, publicKey=b64(target))
+        values = ['FMO', 4, 'userCert', 2, call, 9610123, target, now-80, now+8000]
+        issued = sign(dict(type='userCert', issuerSn=2, subject=subject, iat=now-80, exp=now+8000), values, ik)
+        (p / ('user.json.' + suffix)).write_text(json.dumps([i_cert, issued]))
+    import copy
+    serial=9610002
+    ent_inter=copy.deepcopy(i_cert)
+    ent_inter['sn']=serial
+    ent_it=it.copy()
+    ent_it[3]=serial
+    sign(ent_inter,ent_it,rk)
+    ent_target=pk(key(0x5A))
+    ent_subject=dict(callsign='P-BG0TST',uid=9610123,publicKey=b64(ent_target))
+    ent_ut=['FMO',4,'userCert',serial,'P-BG0TST',9610123,ent_target,now-80,now+8000]
+    ent_user=sign(dict(type='userCert',issuerSn=serial,subject=ent_subject,iat=now-80,exp=now+8000),ent_ut,ik)
+    (p / 'user.json.ent-chain').write_text(json.dumps([ent_inter,ent_user]))
+    for name,flags in [('direct',2),('stamp',1)]:
+        msg=struct.pack('<4sBBHII32s',b'FMOE',1,flags,1,now-30,serial,ent_target)
+        (p / ('user.json.ent-'+name)).write_text(b64(msg+ik.sign(msg)))
     (p / 'station.txt').write_text(appasp_station)
     (p / 'test.cc').write_text(harness)
     # Compile fmo_store.cc with fixed test clock so cert validity is deterministic regardless of host wall clock.
     store_src = (root / 'components/passport_fmo/src/fmo_store.cc').read_text()
-    store_src = store_src.replace('time(nullptr)', '1800000000u')
+    store_src = '#include <ctime>\nextern time_t test_fmo_store_now;\n' + store_src.replace('time(nullptr)', 'test_fmo_store_now')
     (p / 'fmo_store_test.cc').write_text(store_src)
     subprocess.run([
         'c++', '-std=c++17', '-Wall', '-Wextra', '-Werror',

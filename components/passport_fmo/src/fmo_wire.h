@@ -15,6 +15,7 @@ struct Packet {
 bool parse_packet(const uint8_t *data, size_t size, Packet *out);
 size_t write_packet(uint8_t *out, size_t capacity, const Packet &packet);
 uint32_t crc32(const uint8_t *data, size_t size);
+uint32_t crc32_update(uint32_t state, const uint8_t *data, size_t size);
 inline bool route_priority_preempts(uint32_t begin,uint32_t uid,uint32_t active_begin,uint32_t active_uid){
     const int32_t difference=static_cast<int32_t>(begin-active_begin);
     return (difference<0&&difference>=-2000)||(difference==0&&uid<active_uid);

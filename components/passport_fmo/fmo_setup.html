@@ -57,6 +57,9 @@ a{color:var(--green)}
 .swatch-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .swatch{width:32px;height:32px;border-radius:999px;border:2px solid var(--line);padding:0}
 .book-card{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--field);margin-top:8px}
+.book-card .book-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.book-card .book-actions button{width:auto;white-space:nowrap}
+#fmoQslFrame{width:100%;height:75vh;min-height:360px;border:1px solid var(--line);border-radius:12px}
 .book-card svg{width:42px;height:42px;flex:none;color:#ff7a1a}
 .success-mark{width:64px;height:64px;color:var(--green);margin:40px 0 0}
 .recap strong{display:block;font-size:20px;font-weight:650;overflow-wrap:anywhere}.recap span{color:var(--muted);font-size:14px}
@@ -78,14 +81,17 @@ a{color:var(--green)}
 <h1 style="margin:0 0 4px">FMO 互通通联</h1>
 <p class="fmo-conn" id="connectionSummary">正在读取设备状态…</p>
 <div class="group">
-<details id="fmoSection" open><summary>FMO 身份与证书<small>v0.6.14 兼容</small></summary><div class="detail-body">
+<details id="fmoSection" open><summary>FMO 身份与证书</summary><div class="detail-body">
 <p class="help">沿用 FMO Passport 签发服务。本机生成密钥，私钥不会上传。已有原设备身份不会被更改；若设备曾运行原 FMO Passport 固件并已有有效证书，可一键只读导入。</p>
 <p id="fmoWifiNotice" class="help"></p>
+<p id="fmoLegacyNotice" class="help" hidden></p>
 <button id="fmoConnectWifi" class="secondary" type="button" hidden>连接已保存 Wi-Fi（用于联网申请）</button>
+<button id="fmoMigrateLegacy" class="secondary" type="button" hidden>迁移原 FMO 证书到本机公钥</button>
 <button id="fmoImportLegacy" class="secondary" type="button" hidden>从原 FMO 固件导入有效证书</button>
 <button id="fmoInit" class="secondary" type="button">创建本机 FMO 身份</button>
 <button id="fmoRefresh" class="secondary" type="button">查询本机与签发状态</button>
 <p id="fmoIdentity" class="help"></p>
+<p id="fmoCertHealth" class="status" role="status" aria-live="polite" hidden></p>
 <button id="fmoCheckCrl" class="secondary" type="button">检查证书吊销列表</button>
 <p id="fmoCrlStatus" class="status" role="status" aria-live="polite"></p>
 <label for="fmoCallsign">业余无线电呼号</label><input id="fmoCallsign" type="text" maxlength="12" autocomplete="off" spellcheck="false" placeholder="填写自己的呼号">
@@ -126,9 +132,17 @@ a{color:var(--green)}
 <button id="fmoExportStamp" class="secondary" type="button">下载设备印章点阵</button>
 <button id="fmoClearStamp" class="secondary" type="button">清除定制图案，恢复内置章</button>
 <p id="fmoStampStatus" class="status" role="status" aria-live="polite"></p>
+<details id="fmoCloudStampGallery"><summary>FMO 云端印章图库</summary><div class="detail-body">
+<button id="fmoReadCloudStamps" class="secondary" type="button">刷新个人与公共印章</button>
+<label for="fmoCloudStampChoice">云端印章</label><select id="fmoCloudStampChoice" disabled><option value="">请先刷新图库</option></select>
+<div id="fmoCloudStampPreview" class="stamp-preview-wrap" hidden><img id="fmoCloudStampImage" width="104" height="104" alt="云端印章预览" referrerpolicy="no-referrer"></div>
+<button id="fmoUseCloudStamp" class="secondary" type="button" disabled>下载并启用所选印章</button>
+<p id="fmoCloudStampStatus" class="status" role="status" aria-live="polite"></p>
+<a class="secondary" href="https://fmo.simy.live/stamp/plaza" target="_blank" rel="noopener noreferrer">打开通联广场</a>
+</div></details>
 </div></details>
 <details id="fmoBeepSection"><summary>FMO 结束信令音（Roger Beep）<small id="fmoBeepSummary">内置双音</small></summary><div class="detail-body">
-<p class="help">松开讲话键结束发射时，自动发送并本地播放结束信令音（对齐 FMO Passport v0.6.14）。支持内置高-低双音、云端 FBEP 趣味信令音（含专属呼号定制音），或直接上传本地 MP3/WAV/M4A 离线转码（上限 3 秒）。</p>
+<p class="help">松开讲话键结束发射时，自动发送并本地播放结束信令音（对齐 FMO Passport v0.6.19）。支持内置高-低双音、云端 FBEP 趣味信令音（含专属呼号定制音），或直接上传本地 MP3/WAV/M4A 离线转码（上限 3 秒）。</p>
 <label><input id="fmoBeepEnabled" type="checkbox" checked>启用发射结束信令音</label>
 <label for="fmoBeepSelect">云端 / 内置信令音样式</label><select id="fmoBeepSelect"><option value="0">内置双音（960→640 Hz）</option></select>
 <button id="fmoBeepRefresh" class="secondary" type="button">刷新云端信令音清单</button>
@@ -162,9 +176,28 @@ a{color:var(--green)}
 <label for="fmoRestoreBookFile">选择抄收备份 JSON</label>
 <input id="fmoRestoreBookFile" type="file" accept=".json,application/json">
 <button id="fmoRestoreBook" class="secondary" type="button">导入抄收记录</button>
+<button id="fmoRestoreCloudBook" class="secondary" type="button">从 FMO 云端恢复章册</button>
+<button id="fmoBackupCloudBook" class="secondary" type="button">备份章册到 FMO 云端</button>
+<label><input id="fmoAutoBackupBook" type="checkbox">通联空闲时自动备份章册到 FMO 云端</label>
 <label for="fmoBookSearch">搜索呼号</label><input id="fmoBookSearch" type="search" maxlength="12" autocomplete="off" placeholder="输入呼号筛选">
 <p id="fmoBookStatus" class="status" role="status" aria-live="polite"></p>
 <div id="fmoBookEntries"></div>
+</div></details>
+<details id="fmoQslSection"><summary>FMO 云端 QSL 卡片</summary><div class="detail-body">
+<p class="help">打开后会向 FMO Passport 云端提供本机呼号、公钥和章册摘要，用于选择交换对象。卡片及收发件由云端管理。</p>
+<label><input id="fmoLinkQso" type="checkbox">启用 Link 中继 QSO 请求与回执</label>
+<button id="fmoReadLinkQso" class="secondary" type="button">查看本机 QSO 确认记录</button>
+<ul id="fmoLinkQsoRecords" hidden></ul>
+<label for="fmoLinkCardFile">本台 Link 卡片图片</label>
+<input id="fmoLinkCardFile" type="file" accept="image/*">
+<img id="fmoLinkCardPreview" alt="本台 Link 卡片预览" style="max-width:100%;height:auto" hidden>
+<button id="fmoSaveLinkCard" class="secondary" type="button" disabled>保存卡片到设备</button>
+<button id="fmoViewLinkCard" class="secondary" type="button">查看收到的 Link 卡片</button>
+<img id="fmoLinkCardImage" alt="最近收到的 Link QSL 卡片" style="max-width:100%;height:auto" hidden>
+<button id="fmoOpenQsl" type="button">打开 QSL 交换</button>
+<button id="fmoCloseQsl" class="secondary" type="button" hidden>关闭 QSL 交换</button>
+<p id="fmoQslStatus" class="status" role="status" aria-live="polite"></p>
+<iframe id="fmoQslFrame" title="FMO Passport 云端 QSL 交换" sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-modals" referrerpolicy="no-referrer" hidden></iframe>
 </div></details>
 </div>
 </main>
@@ -214,7 +247,7 @@ async function api(path,body,method){
 }
 let fmoBusy=false,fmoPollTimer=null,fmoPollCount=0;
 function stopFmoPoll(){clearTimeout(fmoPollTimer);fmoPollTimer=null;fmoPollCount=0}
-function lockFmo(locked){for(const id of ['fmoConnectWifi','fmoImportLegacy','fmoCheckCrl','fmoReadAprs','fmoSaveAprs','fmoAprsEnabled','fmoAprsLegacy','fmoAprsGrid','fmoAprsSsid','fmoAprsFrequency','fmoAprsHeight','fmoAprsRig','fmoAprsAntenna','fmoReadBook','fmoExportBook','fmoRestoreBookFile','fmoRestoreBook','fmoReadStamp','fmoStampStyle','fmoStampColor','fmoStampLabel','fmoSaveStamp','fmoStampFile','fmoStampThreshold','fmoStampInvert','fmoUploadStamp','fmoExportStamp','fmoClearStamp','fmoBeepEnabled','fmoBeepSelect','fmoBeepRefresh','fmoBeepPreview','fmoBeepApply','fmoBeepFile','fmoBeepPreviewLocal','fmoBeepUploadLocal','fmoBeepClear','fmoSentinelBoot','fmoCompatTx','fmoInit','fmoRefresh','fmoApply','fmoSaveRelay','fmoRefreshServers','fmoSelectServer','fmoUseBuiltin','fmoServerList','fmoPhoto','fmoCallsign','fmoHost','fmoPort','fmoRelayCall','fmoRelayUid','fmoFingerprint']){const el=$(id);if(el)el.disabled=locked||((id==='fmoUploadStamp')&&!stampCustomPixels)||((id==='fmoBeepUploadLocal')&&!localBeepFbep);}}
+function lockFmo(locked){for(const id of ['fmoConnectWifi','fmoImportLegacy','fmoMigrateLegacy','fmoCheckCrl','fmoReadAprs','fmoSaveAprs','fmoAprsEnabled','fmoAprsLegacy','fmoAprsGrid','fmoAprsSsid','fmoAprsFrequency','fmoAprsHeight','fmoAprsRig','fmoAprsAntenna','fmoOpenQsl','fmoLinkQso','fmoReadLinkQso','fmoLinkCardFile','fmoSaveLinkCard','fmoReadBook','fmoExportBook','fmoRestoreBookFile','fmoRestoreBook','fmoRestoreCloudBook','fmoBackupCloudBook','fmoAutoBackupBook','fmoReadStamp','fmoStampStyle','fmoStampColor','fmoStampLabel','fmoSaveStamp','fmoStampFile','fmoStampThreshold','fmoStampInvert','fmoUploadStamp','fmoExportStamp','fmoClearStamp','fmoBeepEnabled','fmoBeepSelect','fmoBeepRefresh','fmoBeepPreview','fmoBeepApply','fmoBeepFile','fmoBeepPreviewLocal','fmoBeepUploadLocal','fmoBeepClear','fmoSentinelBoot','fmoCompatTx','fmoInit','fmoRefresh','fmoApply','fmoSaveRelay','fmoRefreshServers','fmoSelectServer','fmoUseBuiltin','fmoServerList','fmoPhoto','fmoCallsign','fmoHost','fmoPort','fmoRelayCall','fmoRelayUid','fmoFingerprint']){const el=$(id);if(el)el.disabled=locked||((id==='fmoUploadStamp')&&!stampCustomPixels)||((id==='fmoBeepUploadLocal')&&!localBeepFbep)||((id==='fmoSaveLinkCard')&&!localLinkCard);}}
 async function fmoOperation(work,target='fmoStatus'){if(fmoBusy||saveInProgress)return;fmoBusy=true;lockFmo(true);try{await work()}catch(e){say(target,e.message,true)}finally{fmoBusy=false;lockFmo(false)}}
 async function syncPhoneTime(){try{await api('/api/time',{epoch:Math.floor(Date.now()/1000),tz_minutes:-new Date().getTimezoneOffset()})}catch(e){}}
 async function ensureFmoWifi(target='fmoStatus'){
@@ -354,7 +387,15 @@ function packCustomStamp(){
 function applyStampState(st){
  if(!st)return;
  stampCustomOnDevice=Boolean(st.custom_present);
- if(st.style_id)$('fmoStampStyle').value=st.style_id;
+ const select=$('fmoStampStyle');
+ if(st.style_id){
+  select.querySelector('option[data-cloud]')?.remove();
+  if(/^[A-Z][0-9]{3}$/.test(st.style_id)&&!STAMP_STYLES.some(row=>row[0]===st.style_id)){
+   const option=new Option(st.style_id+' · 云端印章',st.style_id);
+   option.dataset.cloud='1';select.add(option);
+  }
+  select.value=st.style_id;
+ }
  if(st.color)$('fmoStampColor').value=st.color;
  if(typeof st.label==='string')$('fmoStampLabel').value=st.label;
  $('fmoStampSummary').textContent=(st.style_id||'G001')+(stampCustomOnDevice?' · 含定制图':'');
@@ -429,7 +470,86 @@ $('fmoClearStamp').onclick=()=>fmoOperation(async()=>{
  say('fmoStampStatus','定制图案已清除，已恢复内置几何印章。');
 },'fmoStampStatus');
 initStampPalette();
-let fmoContacts=[];
+function parseFmoCloudStamps(catalog){
+ const invalid=()=>Error('云端印章清单格式异常，已保留上一次结果。');
+ if(typeof catalog!=='string'||catalog.length>8192)throw invalid();
+ const fields=new Map(),idPattern=/^[A-Z](?!000)[0-9]{3}$/;
+ for(const line of catalog.split(/\r?\n/)){
+  const [key,value,extra]=line.split('=');
+  if(!['mine','pub','all','rev'].includes(key))continue;
+  if(value===undefined||extra!==undefined||value.includes('\r')||fields.has(key))throw invalid();
+  fields.set(key,value);
+ }
+ function ids(key){
+  const raw=fields.get(key);
+  if(raw===undefined)throw invalid();
+  const list=raw?raw.split(','):[];
+  const unique=new Set(list);
+  if(unique.size!==list.length||list.some(id=>!idPattern.test(id)))throw invalid();
+  return unique;
+ }
+ const all=ids('all'),mine=ids('mine'),pub=ids('pub'),revisions=new Map();
+ if(!fields.has('rev'))throw invalid();
+ for(const entry of fields.get('rev').split(',').filter(Boolean)){
+  if(!/^[A-Z](?!000)[0-9]{3}:[a-fA-F0-9]{1,8}$/.test(entry))throw invalid();
+  const [id,rev]=entry.split(':');
+  if(!all.has(id)||revisions.has(id))throw invalid();
+  revisions.set(id,rev.toLowerCase().padStart(8,'0'));
+ }
+ if([...mine,...pub].some(id=>!all.has(id)))throw invalid();
+ return {mine,pub,revisions};
+}
+let fmoCloudStampCatalog;
+function showFmoCloudStamp(){
+ const id=$('fmoCloudStampChoice').value;
+ const preview=$('fmoCloudStampPreview'),image=$('fmoCloudStampImage');
+ if(!fmoCloudStampCatalog?.mine.has(id)&&!fmoCloudStampCatalog?.pub.has(id)){
+  $('fmoUseCloudStamp').disabled=true;
+  preview.hidden=true;image.removeAttribute('src');return;
+ }
+ $('fmoUseCloudStamp').disabled=false;
+ const url=new URL('/stamp/img/'+id+'.png','https://fmo.simy.live');
+ const rev=fmoCloudStampCatalog.revisions.get(id);
+ if(rev)url.searchParams.set('v',rev);
+ preview.hidden=false;image.src=url.href;
+}
+$('fmoCloudStampChoice').onchange=showFmoCloudStamp;
+$('fmoCloudStampImage').onerror=()=>say('fmoCloudStampStatus','手机暂时无法加载这枚印章的预览。',true);
+$('fmoUseCloudStamp').onclick=()=>fmoOperation(async()=>{
+ const id=$('fmoCloudStampChoice').value;
+ if(!fmoCloudStampCatalog?.mine.has(id)&&!fmoCloudStampCatalog?.pub.has(id))throw Error('请先选择云端印章。');
+ const button=$('fmoUseCloudStamp'),select=$('fmoCloudStampChoice');
+ button.disabled=select.disabled=true;
+ try{
+  say('fmoCloudStampStatus',`正在下载并校验 ${id}…`);
+  await syncPhoneTime();
+  const state=await fmoOnlineRequest(()=>api('/api/fmo/stamp?cloud=1',new TextEncoder().encode(id)),'fmoCloudStampStatus');
+  if(state.stamp?.style_id!==id)throw Error('设备尚未确认启用所选印章。');
+  applyStampState(state.stamp);
+  say('fmoCloudStampStatus',`已启用 ${id}，在设备「我的印章」中离线可见。`);
+ }finally{select.disabled=button.disabled=false;}
+},'fmoCloudStampStatus');
+$('fmoReadCloudStamps').onclick=()=>fmoOperation(async()=>{
+ const button=$('fmoReadCloudStamps');button.disabled=true;
+ try{
+  await syncPhoneTime();
+  const result=await fmoOnlineRequest(()=>api('/api/fmo/stamp?cloud=1'),'fmoCloudStampStatus');
+  const catalog=parseFmoCloudStamps(result.catalog);
+  const select=$('fmoCloudStampChoice'),previous=select.value;
+  select.replaceChildren(new Option('请选择印章',''));
+  for(const [label,ids] of [['个人印章',catalog.mine],['公共印章',catalog.pub]]){
+   const group=document.createElement('optgroup');group.label=label;
+   for(const id of ids)if(label!=='公共印章'||!catalog.mine.has(id))group.append(new Option(id,id));
+   if(group.children.length)select.append(group);
+  }
+  fmoCloudStampCatalog=catalog;
+  select.disabled=!(catalog.mine.size||catalog.pub.size);
+  if(catalog.mine.has(previous)||catalog.pub.has(previous))select.value=previous;
+  showFmoCloudStamp();
+  say('fmoCloudStampStatus',`个人 ${catalog.mine.size} 枚，公共 ${catalog.pub.size} 枚。`);
+ }finally{button.disabled=false;}
+},'fmoCloudStampStatus');
+let fmoContacts=[],fmoCardObserver="";
 function showAprs(config){
  if(!config?.available)throw Error('APRS设置暂不可读，未更改原配置。');
  $('fmoAprsEnabled').checked=config.enabled;$('fmoAprsLegacy').checked=config.legacy_beacon;
@@ -445,6 +565,36 @@ $('fmoSaveAprs').onclick=()=>fmoOperation(async()=>{
  const state=await api('/api/fmo',{action:'aprs',enabled,legacy_beacon,grid,frequency,ssid,antenna_height,rig,antenna});showAprs(state.aprs);
  say('fmoAprsStatus',enabled?'已开启按键广播。重新打开设备FMO后生效；本次保存不会发送广播。':'广播已关闭，重新打开设备FMO后生效。');
 },'fmoAprsStatus');
+function makeFmoHeardCard(contact,observer){
+ const card=document.createElement('canvas');card.width=640;card.height=384;
+ const ctx=card.getContext('2d');
+ if(!ctx)throw Error('当前浏览器无法生成卡片。');
+ ctx.fillStyle='#10262c';ctx.fillRect(0,0,640,384);
+ ctx.fillStyle='#f8b965';ctx.fillRect(36,37,48,4);
+ ctx.font='600 23px system-ui';ctx.fillText('SWL 抄收卡',36,83);
+ ctx.fillStyle='#ffffff';ctx.font='700 56px system-ui';ctx.fillText(contact.callsign,36,159,568);
+ ctx.font='23px system-ui';
+ const utc=new Date(contact.last_seen*1000).toISOString().slice(0,19).replace('T',' ');
+ ctx.fillText(`最近抄收 · ${utc} UTC`,36,218,568);
+ if(observer)ctx.fillText(`收听者 · ${observer}`,36,262,568);
+ ctx.fillStyle='#a2c8cd';ctx.fillRect(36,296,568,1);
+ ctx.font='19px system-ui';ctx.fillText('Passport OS · FMO · 单向收听记录',36,337,568);
+ return card.toDataURL('image/png');
+}
+async function shareFmoHeardCard(contact){
+ const url=makeFmoHeardCard(contact,fmoCardObserver);
+ const filename=`passport-swl-${contact.callsign.replace(/[^A-Z0-9-]/g,'-')}-${contact.last_seen}.png`;
+ if(typeof navigator.share==='function'&&typeof File==='function'){
+  const data=Uint8Array.from(atob(url.split(',')[1]),c=>c.charCodeAt(0));
+  const files=[new File([data],filename,{type:'image/png'})];
+  if(navigator.canShare?.({files})){
+   try{await navigator.share({files});return;}
+   catch(error){if(error.name==='AbortError')return;}
+  }
+ }
+ const link=document.createElement('a');link.href=url;link.download=filename;link.click();
+ say('fmoBookStatus','已生成抄收卡，可在下载列表中找到并手动分享。');
+}
 function renderFmoBook(){
  const query=$('fmoBookSearch').value.trim().toUpperCase();$('fmoBookEntries').replaceChildren();
  const matches=fmoContacts.filter(c=>c.callsign.includes(query)).sort((a,b)=>b.last_seen-a.last_seen||a.callsign.localeCompare(b.callsign));
@@ -454,9 +604,13 @@ function renderFmoBook(){
   const title=document.createElement('strong');title.textContent=c.callsign;
   const detail=document.createElement('p');detail.className='help';
   const date=seconds=>new Date(seconds*1000).toLocaleString('zh-CN',{hour12:false});
-  detail.textContent=`初次：${date(c.first_seen)} · 最近：${date(c.last_seen)} · ${c.receptions}次 · UID ${c.uid}`;
+  detail.textContent=`初次：${date(c.first_seen)} · 最近：${date(c.last_seen)} · ${c.receptions}次 · ${c.uid?`UID ${c.uid}`:'UID 未知'}`;
   const badge=document.createElement('span');badge.innerHTML=stampSvgMarkup(c.stamp_style||'G001');
-  entry.append(title,detail,badge);$('fmoBookEntries').append(entry);
+  const actions=document.createElement('div');actions.className='book-actions';
+  const card=document.createElement('button');card.type='button';card.className='secondary';card.textContent='分享抄收卡';
+  card.onclick=async()=>{try{await shareFmoHeardCard(c)}catch(error){say('fmoBookStatus',error.message,true)}};
+  actions.append(badge,card);
+  entry.append(title,detail,actions);$('fmoBookEntries').append(entry);
  }
  if(!matches.length){const empty=document.createElement('p');empty.className='help';empty.textContent=fmoContacts.length?'没有匹配的呼号。':'还没有保存的语音抄收记录。';$('fmoBookEntries').append(empty)}
 }
@@ -467,24 +621,89 @@ $('fmoExportBook').onclick=()=>{
  const a=document.createElement('a');const u=URL.createObjectURL(blob);a.href=u;a.download='passport-qso-book.json';if(a.click)a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
  say('fmoBookStatus',`已导出 ${fmoContacts.length} 位友台章册备份。`);
 };
-$('fmoReadBook').onclick=()=>fmoOperation(async()=>{
- const contacts=[];let total=0,capacity=64;
+const fmoBookCallPattern=/^[A-Z0-9/\-]{2,12}$/;
+const fmoBookStylePattern=/^(?:CUSTOM|[A-Z](?!000)[0-9]{3})$/;
+async function readFmoBook(includeStyles=false){
+ const contacts=[],styles=[];
+ let total=0,capacity=64,styleTotal=0;
  for(let page=0;page<8;++page){
-  const state=await api('/api/fmo?book='+page);
+  const state=await api('/api/fmo?book='+page+(includeStyles?'&styles=1':''));
   if(!state.contacts_available)throw Error('抄收册读取失败，设备没有覆盖原数据。请保留现场后重试。');
   if(!Number.isInteger(state.total)||state.total<0||state.total>64||!Array.isArray(state.contacts)||state.contacts.length>8)throw Error('抄收册响应无效。');
   if(page&&state.total!==total)throw Error('抄收册发生变化，请重新读取。');
   total=state.total;capacity=state.contacts_capacity;
   for(const c of state.contacts){
-   if(typeof c.callsign!=='string'||!/^[A-Z0-9/\-]{2,12}$/.test(c.callsign)||!Number.isInteger(c.uid)||c.uid<1||c.uid>4294967295||!Number.isInteger(c.first_seen)||c.first_seen<1700000000||!Number.isInteger(c.last_seen)||c.last_seen<c.first_seen||!Number.isInteger(c.receptions)||c.receptions<1)throw Error('抄收记录格式无效。');
+   if(typeof c.callsign!=='string'||!fmoBookCallPattern.test(c.callsign)||!Number.isInteger(c.uid)||c.uid<0||c.uid>4294967295||!Number.isInteger(c.first_seen)||c.first_seen<1700000000||!Number.isInteger(c.last_seen)||c.last_seen<c.first_seen||c.last_seen>4294967295||!Number.isInteger(c.receptions)||c.receptions<1||c.receptions>4294967295)throw Error('抄收记录格式无效。');
    contacts.push(c);
   }
-  if(contacts.length>=total)break;
+  if(includeStyles){
+   if(!state.styles_available||!Number.isInteger(state.styles_total)||state.styles_total<0||
+      state.styles_total>64||!Array.isArray(state.styles)||state.styles.length>8)
+    throw Error('友台印章读取失败或格式无效。');
+   if(page&&state.styles_total!==styleTotal)throw Error('友台印章发生变化，请重新读取。');
+   styleTotal=state.styles_total;
+   for(const row of state.styles){
+    if(typeof row.callsign!=='string'||!fmoBookCallPattern.test(row.callsign)||
+       typeof row.stamp_style!=='string'||!fmoBookStylePattern.test(row.stamp_style))throw Error('友台印章格式无效。');
+    styles.push(row);
+   }
+  }
+  if(contacts.length>=total&&styles.length>=styleTotal)break;
  }
  if(contacts.length!==total||new Set(contacts.map(c=>c.uid+':'+c.callsign)).size!==total)throw Error('抄收册数据不完整，请重试。');
+ if(styles.length!==styleTotal||new Set(styles.map(row=>row.callsign)).size!==styleTotal)throw Error('友台印章数据不完整，请重试。');
+ return {contacts,styles,total,capacity};
+}
+$('fmoReadBook').onclick=()=>fmoOperation(async()=>{
+ const {contacts,total,capacity}=await readFmoBook();
  fmoContacts=contacts;renderFmoBook();$('fmoBookCount').textContent=`${total}/${capacity}位友台`;
  say('fmoBookStatus',total>=capacity?'容量已满，已有记录继续更新，新友台暂不加入。':'已读取本机保存记录；设备在语音空闲时批量保存，正常退出FMO会保存本轮。');
 },'fmoBookStatus');
+const fmoQslOrigin='https://fmo.simy.live';
+let fmoQslSummary=null,fmoQslTimer=null;
+function sendFmoQslSummary(event){
+ const frame=$('fmoQslFrame');
+ if(!fmoQslSummary||frame.hidden)return;
+ if(event&&(event.origin!==fmoQslOrigin||event.source!==frame.contentWindow||event.data?.type!=='fmo-ready'))return;
+ frame.contentWindow?.postMessage(fmoQslSummary,fmoQslOrigin);
+ if(event){
+  clearTimeout(fmoQslTimer);
+  fmoQslTimer=null;
+  say('fmoQslStatus','云端 QSL 页面已就绪。');
+ }
+}
+window.addEventListener('message',sendFmoQslSummary);
+$('fmoQslFrame').onload=()=>sendFmoQslSummary();
+$('fmoCloseQsl').onclick=()=>{
+ clearTimeout(fmoQslTimer);
+ fmoQslTimer=null;
+ fmoQslSummary=null;
+ $('fmoQslFrame').hidden=true;
+ $('fmoQslFrame').removeAttribute('src');
+ $('fmoCloseQsl').hidden=true;
+ say('fmoQslStatus','');
+};
+$('fmoOpenQsl').onclick=()=>fmoOperation(async()=>{
+ $('fmoCloseQsl').onclick();
+ const identity=await api('/api/fmo');
+ const call=String(identity.callsign||'').toUpperCase().replace(/^P[.-]/,'');
+ const pk=String(identity.pubkey||'');
+ if(!identity.ready||!/^[A-Z0-9]{3,8}$/.test(call)||!/^[A-Za-z0-9_-]{43}$/.test(pk))
+  throw Error('请先配置有效的 FMO 证书。');
+ const {contacts}=await readFmoBook();
+ const qso=contacts.map(c=>({c:c.callsign,f:c.first_seen,l:c.last_seen,n:c.receptions}));
+ const url=new URL('/qsl/',fmoQslOrigin);
+ url.search=new URLSearchParams({embed:'1',call,pk});
+ fmoQslSummary={type:'fmo-qso',v:1,call,qso};
+ say('fmoQslStatus','正在打开云端 QSL 交换页面。');
+ fmoQslTimer=setTimeout(()=>{
+  fmoQslTimer=null;
+  say('fmoQslStatus','云端页面尚未响应。请检查手机能否上网，再关闭并重开。',true);
+ },15000);
+ $('fmoQslFrame').hidden=false;
+ $('fmoQslFrame').src=url.href;
+ $('fmoCloseQsl').hidden=false;
+},'fmoQslStatus');
 $('fmoRestoreBook').onclick=()=>fmoOperation(async()=>{
  const file=$('fmoRestoreBookFile').files[0];
  if(!file||file.size>32768)throw Error('请选择不超过 32 KiB 的 JSON 备份。');
@@ -492,23 +711,193 @@ $('fmoRestoreBook').onclick=()=>fmoOperation(async()=>{
  if(backup?.v!==1||!Array.isArray(backup.contacts)||backup.contacts.length>64)throw Error('抄收备份格式无效。');
  const keys=['callsign','uid','relay_uid','first_seen','last_seen','receptions','stamp_style'];
  const contacts=backup.contacts.map(record=>Object.fromEntries(keys.map(key=>[key,record?.[key]])));
- const result=await api('/api/fmo',{action:'restore_contacts',v:1,contacts});
+ await restoreFmoBook(contacts,[]);
+},'fmoBookStatus');
+async function restoreFmoBook(contacts,styles,omitted=0){
+ const result=await api('/api/fmo',{action:'restore_contacts',v:1,contacts,styles});
  if(!Number.isInteger(result.added)||!Number.isInteger(result.skipped)||result.added<0||result.skipped<0||result.added+result.skipped!==contacts.length)throw Error('导入结果无法识别。');
  fmoContacts=[];$('fmoBookEntries').replaceChildren();$('fmoExportBook').hidden=true;
  $('fmoBookCount').textContent='请重新读取抄收册';$('fmoRestoreBookFile').value='';
  if(!Number.isInteger(result.styles_added)||result.styles_added<0||!Number.isInteger(result.styles_skipped)||result.styles_skipped<0||typeof result.styles_saved!=='boolean')throw Error('印章导入结果无法识别。');
- const styles=result.styles_saved?`已补充 ${result.styles_added} 个印章样式，跳过 ${result.styles_skipped} 个。`:'抄收记录已处理，新增印章样式保存失败。';
- say('fmoBookStatus',`已添加 ${result.added} 条抄收记录，跳过 ${result.skipped} 条。${styles}请重新读取抄收册。`,!result.styles_saved);
+ const styleResult=result.styles_saved?`已补充 ${result.styles_added} 个印章样式，跳过 ${result.styles_skipped} 个。`:'抄收记录已处理，新增印章样式保存失败。';
+ const capacityResult=omitted?`有 ${omitted} 条云端记录超出本次恢复容量。`:'';
+ say('fmoBookStatus',`已添加 ${result.added} 条抄收记录，跳过 ${result.skipped} 条。${styleResult}${capacityResult}请重新读取抄收册。`,!result.styles_saved);
+}
+function parseFmoCloudBook(text){
+ const lines=text.trimEnd().split(/\r?\n/);
+ const [magic,contactCount,styleCount,...extra]=lines.shift().split(' ');
+ const invalid=()=>Error('云端章册备份格式不完整或无效。');
+ const count=value=>/^[0-9]{1,5}$/.test(value||'')?Number(value):NaN;
+ if(magic!=='BK'||extra.length||count(contactCount)+count(styleCount)!==lines.length)throw invalid();
+ const contacts=new Map(),styles=new Map();
+ const uint=value=>/^[0-9]{1,10}$/.test(value)&&Number(value)<=4294967295?Number(value):NaN;
+ for(const line of lines){
+  const [kind,callsign,...fields]=line.split(' ');
+  if(!fmoBookCallPattern.test(callsign||''))throw invalid();
+  if(kind==='Q'&&fields.length===3&&!contacts.has(callsign)){
+   const [first_seen,last_seen,receptions]=fields.map(uint);
+   if(!(first_seen>=1700000000&&last_seen>=first_seen&&receptions>0))throw invalid();
+   contacts.set(callsign,{callsign,uid:0,relay_uid:0,first_seen,last_seen,receptions});
+  }else if(kind==='S'&&fields.length===2&&!styles.has(callsign)){
+   const [stamp_style,updated]=fields;
+   if(!(fmoBookStylePattern.test(stamp_style)&&Number.isInteger(uint(updated))))throw invalid();
+   styles.set(callsign,{callsign,stamp_style,updated:Number(updated)});
+  }else throw invalid();
+ }
+ if(contacts.size!==Number(contactCount)||styles.size!==Number(styleCount))throw invalid();
+ return {contacts:[...contacts.values()].sort((a,b)=>b.last_seen-a.last_seen),
+         styles:[...styles.values()].sort((a,b)=>b.updated-a.updated)};
+}
+async function requestFmoCloudBook(identity,body){
+ const call=String(identity.callsign||'').toUpperCase().replace(/^P[.-]/,'');
+ const pk=String(identity.pubkey||'');
+ if(!identity.ready||!/^[A-Z0-9]{3,8}$/.test(call)||!/^[A-Za-z0-9_-]{43}$/.test(pk))
+  throw Error('请先配置有效的 FMO 证书。');
+ const upload=body!==undefined;
+ const url=new URL(upload?'/stamp/backup':'/stamp/restore',fmoQslOrigin);
+ url.search=new URLSearchParams({call,pk});
+ const controller=new AbortController();
+ const timer=setTimeout(()=>controller.abort(),12000);
+ try{
+  const options={cache:'no-store',credentials:'omit',redirect:'error',
+                 referrerPolicy:'no-referrer',signal:controller.signal};
+  if(upload)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body});
+  const response=await fetch(url,options);
+  if(upload){
+   if(response.body)response.body.cancel().catch(()=>{});
+   if(!response.ok)throw Error(`上传云端章册失败（HTTP ${response.status}）。`);
+   return;
+  }
+  if((!response.ok&&response.status!==404)||!response.body)throw Error(`读取云端章册失败（HTTP ${response.status}）。`);
+  const reader=response.body.getReader();
+  const decoder=new TextDecoder('utf-8',{fatal:true});
+  let text='',size=0;
+  try{
+   for(;;){
+    const {done,value}=await reader.read();
+    if(done)break;
+    size+=value.byteLength;
+    if(size>32768)throw Error('云端章册超过 32 KiB。');
+    text+=decoder.decode(value,{stream:true});
+   }
+   text+=decoder.decode();
+   if(response.status===404){
+    const reason=JSON.parse(text);
+    if(reason?.ok===false&&reason.error==='没有备份或无权读取')return null;
+    throw Error('云端章册路径返回未知错误（HTTP 404）。');
+   }
+   return parseFmoCloudBook(text);
+  }finally{reader.cancel().catch(()=>{});}
+ }finally{clearTimeout(timer);}
+}
+$('fmoRestoreCloudBook').onclick=()=>fmoOperation(async()=>{
+ say('fmoBookStatus','正在读取本机身份的 FMO 云端章册。');
+ const cloud=await requestFmoCloudBook(await api('/api/fmo'));
+ if(!cloud||(!cloud.contacts.length&&!cloud.styles.length)){say('fmoBookStatus','没有可读取的云端章册。');return;}
+ const contacts=cloud.contacts.slice(0,64),styles=cloud.styles.slice(0,64);
+ await restoreFmoBook(contacts,styles,cloud.contacts.length+cloud.styles.length-contacts.length-styles.length);
 },'fmoBookStatus');
+function mergeFmoCloudBook(local,cloud){
+ const qso=new Map(),style=new Map();
+ for(const {callsign:c,first_seen:f,last_seen:l,receptions:n} of [...(cloud?.contacts||[]),...local.contacts]){
+  const prev=qso.get(c);
+  qso.set(c,prev?{c,f:Math.min(prev.f,f),l:Math.max(prev.l,l),n:Math.max(prev.n,n)}:{c,f,l,n});
+ }
+ for(const {callsign:c,stamp_style:id} of [...(cloud?.styles||[]),...local.styles])style.set(c,{c,id});
+ return {v:1,qso:[...qso.values()],style:[...style.values()]};
+}
+$('fmoBackupCloudBook').onclick=()=>fmoOperation(async()=>{
+ const identity=await api('/api/fmo');
+ const local=await readFmoBook(true);
+ if(!local.contacts.length&&!local.styles.length)throw Error('本机章册没有可备份的记录。');
+ say('fmoBookStatus','正在读取原有云端章册。');
+ const cloud=await requestFmoCloudBook(identity);
+ if(!cloud&&!window.confirm('原服务没有返回可读取的备份。是否用当前设备章册建立云备份？')){
+  say('fmoBookStatus','已取消云端备份。');return;
+ }
+ const snapshot=mergeFmoCloudBook(local,cloud);
+ const body=JSON.stringify(snapshot);
+ if(body.length>32768)throw Error('合并后的章册超过 32 KiB，云端备份未更新。');
+ say('fmoBookStatus','正在上传并核对云端章册。');
+ await requestFmoCloudBook(identity,body);
+ const saved=await requestFmoCloudBook(identity);
+ const received=new Map(saved?.contacts.map(row=>[row.callsign,row]));
+ const savedStyles=new Map(saved?.styles.map(row=>[row.callsign,row.stamp_style]));
+ if(!saved||snapshot.qso.some(({c,f,l,n})=>{
+  const row=received.get(c);
+  return !row||row.first_seen>f||row.last_seen<l||row.receptions<n;
+ })||snapshot.style.some(({c,id})=>savedStyles.get(c)!==id))
+  throw Error('云端已接收上传，但回读结果尚未确认。');
+ say('fmoBookStatus',`云端已确认备份 ${snapshot.qso.length} 条抄收记录和 ${snapshot.style.length} 个友台印章样式。`);
+},'fmoBookStatus');
+let fmoHealthIdentity='',fmoHealthRequest;
+async function refreshFmoCertificateHealth(state){
+ const {pubkey:pk,certificate_fp:fp}=state;
+ const isDigest=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{43}$/.test(value);
+ const key=isDigest(pk)&&isDigest(fp)?pk+':'+fp:'';
+ const warning=$('fmoCertHealth');
+ if(key===fmoHealthIdentity)return;
+ fmoHealthRequest?.abort();
+ fmoHealthIdentity=key;
+ warning.hidden=true;
+ if(!key)return;
+ const url=new URL('/ca/status','https://fmo.simy.live');
+ url.search=new URLSearchParams({pk,fp});
+ const controller=new AbortController();
+ fmoHealthRequest=controller;
+ const timer=setTimeout(()=>controller.abort(),8000);
+ try{
+  const response=await fetch(url,{cache:'no-store',credentials:'omit',redirect:'error',
+   referrerPolicy:'no-referrer',signal:controller.signal});
+  if(!response.ok||!response.body)return;
+  const reader=response.body.getReader();
+  const decoder=new TextDecoder('utf-8',{fatal:true});
+  let body='',size=0;
+  try{
+   for(;;){
+    const {done,value}=await reader.read();
+    if(done)break;
+    size+=value.byteLength;
+    if(size>17000)return;
+    body+=decoder.decode(value,{stream:true});
+   }
+   body+=decoder.decode();
+  }finally{reader.cancel().catch(()=>{});}
+  const status=JSON.parse(body);
+  if(controller.signal.aborted||(status?.revoked!==true&&status?.expired!==true))return;
+  const reason=status.revoked===true?'已吊销':'已过期';
+  say('fmoCertHealth',`FMO 签发服务提示本机证书${reason}。可在下方重新申请。`,true);
+  warning.hidden=false;
+ }catch{}finally{
+  clearTimeout(timer);
+  if(fmoHealthRequest===controller)fmoHealthRequest=undefined;
+ }
+}
 async function fmoLocal(){
- const state=await api('/api/fmo');$('fmoIdentity').textContent=state.pubkey?(state.ready?`证书有效：${state.callsign} · UID ${state.uid}`:'本机身份已创建，等待有效证书'):'尚未创建本机身份';
+ const state=await api('/api/fmo');
+ fmoCardObserver=state.ready&&typeof state.callsign==='string'&&/^[A-Z0-9/\-]{2,12}$/.test(state.callsign)?state.callsign:'';
+ $('fmoIdentity').textContent=state.pubkey?(state.ready?`本机证书：${state.callsign} · UID ${state.uid}`:
+  state.certificate_expired===true?'本机证书已过期，请重新申请。':state.message||'本机身份已创建，等待有效证书'):'尚未创建本机身份';
+ void refreshFmoCertificateHealth(state);
  if(typeof state.sta_connected==='boolean'){staConnected=state.sta_connected;updateFmoWifiNotice();}
  const leg=state.legacy_cred;
  if(leg&&leg.available&&!state.ready){$('fmoImportLegacy').hidden=false;$('fmoImportLegacy').textContent=`从原 FMO 固件导入证书（${leg.callsign||''}）`;}
  else $('fmoImportLegacy').hidden=true;
+ $('fmoMigrateLegacy').hidden=!(leg?.available&&!state.ready);
+ const publicOnly=leg?.public_only===true&&!state.ready;
+ const legacyNotice=$('fmoLegacyNotice');
+ legacyNotice.hidden=!publicOnly;
+ if(publicOnly){
+  legacyNotice.textContent='检测到原 FMO 证书（'+leg.callsign+'），当前只读到了公开证书。签发服务能否换发需由审核确认。';
+  const call=$('fmoCallsign');
+  if(!call.value)call.value=leg.callsign.replace(/^P[.-]/,'');
+ }
+
  if(state.stamp)applyStampState(state.stamp);
  if(state.beep)applyBeepState(state.beep,state.callsign||'');
  if($('fmoSentinelBoot'))$('fmoSentinelBoot').checked=state.sentinel_boot===true;
+ $('fmoAutoBackupBook').checked=state.cloud_backup===true;
+ $('fmoLinkQso').checked=state.link_qso===true;
  if($('fmoCompatTx'))$('fmoCompatTx').checked=state.compat_tx===true;
  if(state.callsign&&!$('fmoCallsign').value)$('fmoCallsign').value=state.callsign;
  const previous=$('fmoServerList').value;
@@ -700,6 +1089,103 @@ $('fmoSentinelBoot').onchange=()=>fmoOperation(async()=>{
  if($('fmoSentinelBoot'))$('fmoSentinelBoot').checked=state.sentinel_boot===true;
  say('fmoStatus',enabled?'已开启：开机与退出 FMO 后自动后台守听。':'已关闭：开机不守听，仅在 FMO 点「转后台守听」时生效。');
 },'fmoStatus');
+$('fmoAutoBackupBook').onchange=()=>fmoOperation(async()=>{
+ const control=$('fmoAutoBackupBook'),enabled=control.checked;
+ try{
+  const state=await api('/api/fmo',{action:'cloud_backup',enabled});
+  control.checked=state.cloud_backup===true;
+  say('fmoBookStatus',control.checked?'已开启 FMO 章册自动备份。':'已关闭 FMO 章册自动备份。');
+ }catch(error){control.checked=!enabled;throw error;}
+},'fmoBookStatus');
+$('fmoLinkQso').onchange=()=>fmoOperation(async()=>{
+ const control=$('fmoLinkQso'),enabled=control.checked;
+ try{
+  const state=await api('/api/fmo',{action:'link_qso',enabled});
+  control.checked=state.link_qso===true;
+  say('fmoQslStatus',control.checked?'已开启 Link 中继 QSO，返回设备后重新连接中继生效。':'已关闭 Link 中继 QSO。');
+ }catch(error){control.checked=!enabled;throw error;}
+},'fmoQslStatus');
+$('fmoReadLinkQso').onclick=()=>fmoOperation(async()=>{
+ const records=[];
+ let total=0;
+ for(let page=0;page<4;++page){
+  const state=await api('/api/fmo?qso='+page);
+  if(!Number.isInteger(state.total)||state.total<0||state.total>32||(page&&state.total!==total)||
+     !Array.isArray(state.records)||state.records.length>8)throw Error('QSO记录读取不完整。');
+  total=state.total;
+  records.push(...state.records);
+  if(records.length>=total)break;
+ }
+ if(records.length!==total)throw Error('QSO记录读取不完整。');
+ const labels={peer_confirmed:'对方已确认',reply_broker_ack:'中继已收到本机回执'};
+ const rows=records.map(record=>{
+  if(!labels[record.result]||typeof record.callsign!=='string'||!Number.isInteger(record.utc)||
+     record.utc<1700000000||record.utc>4294967295||!Number.isInteger(record.relay_uid))
+   throw Error('QSO记录格式无效。');
+  const row=document.createElement('li');
+  const time=new Date(record.utc*1000).toLocaleString('zh-CN',{hour12:false});
+  row.textContent=`${record.callsign} · ${labels[record.result]} · 中继 ${record.relay_uid} · ${time}`;
+  return row;
+ });
+ const list=$('fmoLinkQsoRecords');
+ list.replaceChildren(...rows);list.hidden=!rows.length;
+ say('fmoQslStatus',rows.length?`已读取最近 ${rows.length} 条 QSO 记录。`:'暂无已保存的 QSO 确认记录。');
+},'fmoQslStatus');
+let localLinkCard=null,localLinkPreview='';
+async function prepareLinkCard(file){
+ if(!file||file.size>12*1024*1024)throw Error('请选择不超过 12 MiB 的图片。');
+ const url=URL.createObjectURL(file);
+ const image=new Image();
+ try{
+  await new Promise((resolve,reject)=>{
+   image.onload=resolve;
+   image.onerror=()=>reject(Error('无法读取图片。'));
+   image.src=url;
+  });
+  const w=image.naturalWidth,h=image.naturalHeight;
+  if(!w||!h)throw Error('图片尺寸无效。');
+  const canvas=document.createElement('canvas');
+  const ctx=canvas.getContext('2d');
+  let scale=Math.min(1,640/w,640/h,Math.sqrt(307200/(w*h)));
+  for(let attempt=0;attempt<6;++attempt){
+   canvas.width=Math.max(1,Math.floor(w*scale));
+   canvas.height=Math.max(1,Math.floor(h*scale));
+   ctx.fillStyle='white';
+   ctx.fillRect(0,0,canvas.width,canvas.height);
+   ctx.drawImage(image,0,0,canvas.width,canvas.height);
+   for(const quality of [.84,.7,.55,.4]){
+    const jpeg=await encodeBackground(canvas,quality);
+    if(jpeg.type==='image/jpeg'&&jpeg.size<=16384)return jpeg;
+   }
+   scale*=.75;
+  }
+  throw Error('图片无法压缩到 16 KiB。');
+ }finally{URL.revokeObjectURL(url);}
+}
+$('fmoLinkCardFile').onchange=()=>fmoOperation(async()=>{
+ const preview=$('fmoLinkCardPreview');
+ localLinkCard=null;preview.hidden=true;
+ if(localLinkPreview){URL.revokeObjectURL(localLinkPreview);localLinkPreview='';}
+ const file=$('fmoLinkCardFile').files[0];
+ if(!file)return;
+ localLinkCard=await prepareLinkCard(file);
+ localLinkPreview=URL.createObjectURL(localLinkCard);
+ preview.src=localLinkPreview;preview.hidden=false;
+ say('fmoQslStatus',`预览已生成，${Math.ceil(localLinkCard.size/1024)} KiB。`);
+},'fmoQslStatus');
+$('fmoSaveLinkCard').onclick=()=>fmoOperation(async()=>{
+ if(!localLinkCard)return;
+ const result=await api('/api/fmo/link-card',localLinkCard);
+ if(result.saved!==true)throw Error('设备未确认保存卡片。');
+ say('fmoQslStatus','卡片已保存。回到设备，从菜单选择「发布本台卡片」。');
+},'fmoQslStatus');
+$('fmoViewLinkCard').onclick=()=>{
+ const img=$('fmoLinkCardImage');
+ img.hidden=true;
+ img.onload=()=>{img.hidden=false;say('fmoQslStatus','已读取最近保存的 Link 卡片。');};
+ img.onerror=()=>{say('fmoQslStatus','设备暂无已保存的 Link 卡片。',true);};
+ img.src='/api/fmo/link-card?t='+encodeURIComponent(window.__T||'')+'&ts='+Date.now();
+};
 $('fmoCompatTx').onchange=()=>fmoOperation(async()=>{
  const enabled=$('fmoCompatTx').checked;
  const state=await api('/api/fmo',{action:'compat',enabled});
@@ -715,13 +1201,23 @@ async function fmoCheck(){
  if(state.state==='ready'){
   if(!state.cert||typeof state.cert!=='string'||state.cert.length>16384)throw Error('签发数据格式不受支持，未更改现有身份。');
   const result=await api('/api/fmo',{action:'import',certificate:state.cert});if(!result.ready)throw Error(result.message||'证书未能生效。');
-  stopFmoPoll();await fmoLocal();say('fmoStatus','证书已校验并保存，可以返回设备打开 FMO。');
+  stopFmoPoll();await fmoLocal();
+  if(!local.ready&&state.ent)await fmoOnlineRequest(()=>api('/api/fmo/ca'));
+  say('fmoStatus','证书已校验并保存，可以返回设备打开 FMO。');
  }else if(state.state==='rejected'){stopFmoPoll();say('fmoStatus',state.message||'申请未通过，请更正信息后重试。',true)}
  else if(state.state==='pending'){say('fmoStatus','等待签发服务审核，本页每五秒查询一次。也可稍后重新打开查询。');scheduleFmoPoll()}
  else if(state.state==='none'){stopFmoPoll();say('fmoStatus','签发服务没有本机申请记录，请填写资料后主动提交。')}
  else throw Error('签发服务返回未知状态，未导入证书。');
 }
 $('fmoConnectWifi').onclick=()=>fmoOperation(async()=>{await ensureFmoWifi('fmoStatus');say('fmoStatus','路由器已连接，现在可以查询状态、申请证书或检查吊销列表。')});
+$('fmoMigrateLegacy').onclick=()=>fmoOperation(async()=>{
+ if(!confirm('向 FMO 签发服务提交迁移请求？签发服务可能使旧公钥的证书失效。'))return;
+ stopFmoPoll();await syncPhoneTime();
+ say('fmoStatus','正在请求签发服务换发证书…');
+ const state=await fmoOnlineRequest(()=>api('/api/fmo',{action:'migrate_legacy'}));
+ if(!state.ready)throw Error('换发的证书未能生效。');
+ await fmoLocal();say('fmoStatus','换发证书已验证并保存在本机，可以返回设备打开 FMO。');
+});
 $('fmoImportLegacy').onclick=()=>fmoOperation(async()=>{stopFmoPoll();await syncPhoneTime();const state=await api('/api/fmo',{action:'import_legacy'});if(!state.ready)throw Error(state.message||'原 FMO 固件证书未能导入。');await fmoLocal();say('fmoStatus','已只读导入原 FMO 固件有效证书（原固件凭据未修改），可返回设备打开 FMO。')});
 $('fmoInit').onclick=()=>fmoOperation(async()=>{stopFmoPoll();await api('/api/fmo',{action:'init'});await fmoLocal();say('fmoStatus','本机身份已准备；已有密钥会继续使用。')});
 $('fmoCheckCrl').onclick=()=>fmoOperation(async()=>{
@@ -766,6 +1262,11 @@ $('fmoSaveRelay').onclick=()=>fmoOperation(async()=>{
 });
 async function initFmoPage(){
  initStampPalette();
+ if(qs.get('view')==='qsl'){
+  const section=$('fmoQslSection');
+  section.open=true;
+  section.scrollIntoView();
+ }
  try{
   const st=await api('/api/setup');
   lanMode=st.lan_mode===true;

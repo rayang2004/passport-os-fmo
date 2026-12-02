@@ -214,7 +214,7 @@ static void storage_forget_files(void) {
     portEXIT_CRITICAL(&s_mux);
 }
 
-static esp_err_t mount_locked(void) {
+static esp_err_t mount_locked(bool allow_format) {
     if (s_storage_mounted) return ESP_OK;
     esp_vfs_spiffs_conf_t conf = {
         .base_path = SPIFFS_BASE,
@@ -229,7 +229,7 @@ static esp_err_t mount_locked(void) {
         vTaskDelay(pdMS_TO_TICKS(50));
         err = esp_vfs_spiffs_register(&conf);
     }
-    if (err == ESP_FAIL) {
+    if (err == ESP_FAIL && allow_format) {
         const esp_partition_t *partition = esp_partition_find_first(
             ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "storage");
         if (!partition) return ESP_ERR_NOT_FOUND;
@@ -252,7 +252,7 @@ static esp_err_t ensure_spiffs(void) {
     if (s_storage_mounted) return ESP_OK;
     SemaphoreHandle_t lock = storage_lock();
     xSemaphoreTake(lock, portMAX_DELAY);
-    esp_err_t err = mount_locked();
+    esp_err_t err = mount_locked(true);
     xSemaphoreGive(lock);
     return err;
 }
@@ -279,11 +279,10 @@ void home_profile_storage_prepare(void) {
 }
 
 esp_err_t home_profile_storage_acquire(bool initialize_blank) {
-    (void)initialize_blank;
     SemaphoreHandle_t lock = storage_lock();
     if (!lock) return ESP_FAIL;
     xSemaphoreTake(lock, portMAX_DELAY);
-    esp_err_t err = mount_locked();
+    esp_err_t err = mount_locked(initialize_blank);
     if (err != ESP_OK) {
         xSemaphoreGive(lock);
     }

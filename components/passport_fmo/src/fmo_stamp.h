@@ -62,6 +62,19 @@ StampLoad load_custom_stamp_image(const StampConfig &cfg, uint8_t pixels[kStampP
 bool save_custom_stamp_image(const uint8_t pixels[kStampPixelBytes], StampConfig *cfg, bool initialize_blank);
 bool clear_custom_stamp_image(StampConfig *cfg);
 
+constexpr unsigned kCloudStampSide=104;
+constexpr size_t kCloudStampMaskBytes=kCloudStampSide*kCloudStampSide;
+constexpr size_t kCloudStampColorBytes=kCloudStampMaskBytes*3;
+using ReadCloudStamp=int (*)(void *context,uint8_t *data,size_t capacity);
+bool cloud_stamp_id(const char *id);
+inline unsigned stamp_choices(const StampConfig &cfg,const uint8_t *custom) {
+    return kBuiltinStampCount+(cfg.custom_present&&custom?1u:0u)+(cloud_stamp_id(cfg.style_id)?1u:0u);
+}
+bool cloud_stamp_revision(const char *catalog,const char *id,bool selectable,uint32_t &revision);
+bool cache_cloud_stamp(const char *id,uint32_t revision,const char *protected_id,ReadCloudStamp read,void *context);
+// Pass a buffer of kCloudStampColorBytes. Returns the verified image size or zero.
+size_t load_cloud_stamp(const char *id,uint8_t *pixels);
+
 StampLoad load_peer_stamps(PeerStamps *out);
 bool save_peer_stamps(const PeerStamps &stamps);
 }

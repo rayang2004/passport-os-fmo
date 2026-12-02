@@ -43,6 +43,8 @@ source=r'''
 #include "fmo_favorites.h"
 #include "fmo_stamp.h"
 #include "fmo_navigation.h"
+#include "fmo_active_stations.h"
+#include "fmo_rx_loudness.h"
 #include "fmo_host_bridge.h"
 #include "fmo_peers.h"
 #include "fmo_announcements.h"
@@ -68,6 +70,57 @@ int main(int argc,char **argv){
  Credential c;std::string error;
  assert(verify_bundle(reinterpret_cast<const uint8_t *>(bundle.data()),bundle.size(),root.c_str(),pk,1800000000,&c,&error));
  assert(c.uid==123&&!strcmp(c.callsign,"BG0TEST")&&c.expires==1800008000);
+ // Compare the migration proof to the independent Python Ed25519 vector.
+ uint8_t new_seed[32],new_pk[32],new_sk[64];
+ std::memset(new_seed,4,sizeof(new_seed));
+ assert(crypto_sign_seed_keypair(new_pk,new_sk,new_seed)==0);
+ MigrationProof migration;
+ assert(make_migration_proof(sk,new_pk,c.callsign,1800000000,&migration));
+ assert(migration.old_pk==base64url(pk,32)&&migration.new_pk==base64url(new_pk,32));
+ assert(migration.call=="BG0TEST"&&migration.timestamp=="1800000000");
+ assert(migration.signature==read((std::string(argv[2])+".migration").c_str()));
+ assert(!make_migration_proof(sk,pk,c.callsign,1800000000,&migration)&&migration.signature.empty());
+ assert(!make_migration_proof(sk,new_pk,"BG0TEST|ZZ",1800000000,&migration));
+ assert(!make_migration_proof(sk,new_pk,c.callsign,1234,&migration));
+ puts("FMO legacy migration: independent Ed25519 payload, public-key binding and malformed input PASS");
+ const std::string ticket_path=std::string(argv[2])+".ent";
+ const auto ent_chain=read((ticket_path+".chain").c_str());
+ Credential entitled;
+ assert(verify_bundle(reinterpret_cast<const uint8_t *>(ent_chain.data()),ent_chain.size(),root.c_str(),pk,1800000000,&entitled,&error));
+ const auto verify_fixture=[&](const char *suffix,const Credential &owner,uint32_t at=1800000000){
+    const auto ticket=read((ticket_path+suffix).c_str());
+    return verify_entitlement(reinterpret_cast<const uint8_t *>(ticket.data()),ticket.size(),owner,at);
+ };
+ const auto grant=verify_fixture("",entitled);
+ assert(grant.features==kEntitlementDirectCall&&grant.expires==entitled.expires);
+ assert(verify_fixture(".stamp",entitled).features==1);
+ assert(!verify_fixture("",c).expires);
+ assert(!verify_fixture(".wrong-device",entitled).expires);
+ assert(!verify_fixture(".expired",entitled).expires);
+ assert(!verify_fixture(".future",entitled).expires);
+ assert(!verify_fixture(".oversized",entitled).expires);
+ assert(!verify_fixture(".bad-sig",entitled).expires);
+ assert(!verify_fixture("",entitled,entitled.expires).expires);
+ puts("FMOE single-call grant: CA signature, issuer, device binding, feature bit, lifetime and certificate expiry PASS");
+ const auto admin_expected=read((std::string(argv[2])+".admin-ticket").c_str());
+ std::string admin_ticket;
+ assert(make_admin_ticket(c,sk,1800000000,&admin_ticket)&&admin_ticket==admin_expected&&admin_ticket.size()==139);
+ assert(!make_admin_ticket(c,new_sk,1800000000,&admin_ticket)&&admin_ticket.empty());
+ assert(!make_admin_ticket(c,sk,c.expires,&admin_ticket));
+ authorized_roll=false;
+ assert(handler_admin_ticket(nullptr)==401&&identity_loads==0);
+ authorized_roll=true;
+ assert(handler_admin_ticket(nullptr)==-1&&identity_loads==0);
+ mock_clock_valid=true;
+ assert(handler_admin_ticket(nullptr)==-1&&identity_loads==1);
+ boot_identity=c;mock_identity_secret=sk;identity_success=true;
+ assert(handler_admin_ticket(nullptr)==0&&http_reply=="{\"ticket\":\""+admin_expected+"\"}");
+ revocation_bind(c);
+ assert(revocation_accept(CrlLevel::User,c,{12,1800001000,true,1799999990,1799999990},1800000000));
+ assert(handler_admin_ticket(nullptr)==-1&&http_error.find("不可用于签发")!=std::string::npos);
+ revocation_bind(Credential{});
+ mock_clock_valid=false;mock_identity_secret=nullptr;identity_success=false;identity_loads=0;loaded_secret=nullptr;
+ puts("FMO admin ticket: independent Ed25519 bytes, authenticated route, clock, key mismatch and revocation gates PASS");
  // Track cJSON's live allocation bytes independently of the CBOR buffer.
  // Large signed lists must not allocate one JSON node tree per entry.
  static size_t json_live=0,json_peak=0;
@@ -240,6 +293,13 @@ int main(int argc,char **argv){
  auto duplicate=bundle+bundle;assert(!verify_bundle(reinterpret_cast<const uint8_t *>(duplicate.data()),duplicate.size(),root.c_str(),pk,1800000000,&c,&error));
  Relay relay{};strcpy(relay.host,"relay.example.test");strcpy(relay.callsign,"BG0SRV");relay.uid=456;relay.port=1883;memset(relay.fingerprint,7,32);
  std::string password;assert(auth_password(c,sk,relay,1800000000,&password));std::ofstream(argv[4])<<password;
+ Relay owner=relay;
+ owner.uid=c.uid;std::memcpy(owner.fingerprint,c.fingerprint,32);
+ assert(auth_password(c,sk,owner,1800000000,&password));std::ofstream(std::string(argv[4])+".owner")<<password;
+ owner.fingerprint[0]^=1;
+ assert(auth_password(c,sk,owner,1800000000,&password));std::ofstream(std::string(argv[4])+".same-uid")<<password;
+ owner.uid=456;std::memcpy(owner.fingerprint,c.fingerprint,32);
+ assert(auth_password(c,sk,owner,1800000000,&password));std::ofstream(std::string(argv[4])+".same-fp")<<password;
  assert(!auth_password(c,sk,relay,c.expires,&password));
  BroadcastConfig bc;std::string frame,login,login_call;
  assert(!broadcast_frame(c,sk,bc,BroadcastKind::CQ,456,1800000000,&frame));
@@ -397,7 +457,20 @@ int main(int argc,char **argv){
  assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::None);
  assert(nav.menu_index==0&&relay_label->text.find("> 选择服务器")!=std::string::npos);
  const auto menu_text=relay_label->text;show("live RX","relay","BG0RX");assert(relay_label->text==menu_text);
- key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==17);
+ key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==26);
+ key(BSP_BTN_OK,BTN_EVT_CLICK,0);assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::PublishLinkCard);
+ key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==25);
+ key(BSP_BTN_OK,BTN_EVT_CLICK,0);assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::FetchLinkCard);
+ key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==24);
+ key(BSP_BTN_OK,BTN_EVT_CLICK,0);assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::ExchangeQso);
+ key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==23);
+ key(BSP_BTN_OK,BTN_EVT_CLICK,0);assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::OpenQsl);
+ key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==22);
+ key(BSP_BTN_OK,BTN_EVT_CLICK,0);assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::ToggleRoll);
+ key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==23);
+ key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==24);
+ key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==25);
+ key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==26);
  key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==0);
  key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);assert(nav.menu_index==1);
  key(BSP_BTN_OK,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);
@@ -442,7 +515,7 @@ int main(int argc,char **argv){
  discovery_retry_view(true);assert(state_label->text=="正在重新连接发现服务");
  normal_view();const auto prior_retry_text=state_label->text;discovery_retry_view(true);assert(state_label->text==prior_retry_text);
  normal_view();key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);
- for(int i=0;i<13;++i)key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);
+ for(unsigned i=0;i<kMenuSize-5;++i)key(BSP_BTN_UP,BTN_EVT_CLICK,0);process_controls(nav,catalog,&heard,true);
  key(BSP_BTN_OK,BTN_EVT_CLICK,0);action=process_controls(nav,catalog,&heard,true);assert(action==fmo::UiAction::Exit);navigate(action);assert(navigated==APP_ID_LAUNCHER);
  normal_view();page=fmo::Page::Menu;nav.menu_index=14;switch_requested=true;assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::ConnectBuiltin);
  normal_view();page=fmo::Page::Menu;nav.menu_index=15;switch_requested=true;assert(process_controls(nav,catalog,&heard,true)==fmo::UiAction::ToggleSentinel);
@@ -741,6 +814,34 @@ int main(int argc,char **argv){
   assert(relay_label->text=="你好, hello");
   normal_view();
  }
+ {
+  ActiveStations stations;
+  assert(stations.heard(15,2872,"BG5ABC",100));
+  assert(stations.heard(16,531,"BI4TES",200));
+  Navigation station_nav;RelayList station_relays;
+  page=Page::Menu;station_nav.menu_index=18;next_requested=previous_requested=0;
+  menu_requested=back_requested=false;switch_requested=true;
+  auto service=[&](){return process_controls(station_nav,station_relays,nullptr,false,nullptr,nullptr,nullptr,false,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,&stations);};
+  assert(service()==UiAction::None&&page==Page::ActiveStations&&relay_label->text=="BI4TES");
+  assert(state_label->text.find("#531")!=std::string::npos);
+  key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);service();assert(relay_label->text=="BG5ABC");
+  key(BSP_BTN_OK,BTN_EVT_CLICK,0);service();assert(page==Page::Menu);
+  station_nav.menu_index=19;key(BSP_BTN_OK,BTN_EVT_CLICK,0);assert(service()==UiAction::ToggleDisplayFlip);
+  station_nav.menu_index=20;key(BSP_BTN_OK,BTN_EVT_CLICK,0);assert(service()==UiAction::ToggleRxLoudness);
+  normal_view();
+ }
+ {
+  RxLoudness level;
+  int16_t frame[320]{};
+  level.process(frame,320);assert(frame[0]==0);
+  std::fill_n(frame,320,int16_t(50));level.process(frame,320);assert(frame[0]==50);
+  for(unsigned i=0;i<35;++i){std::fill_n(frame,320,int16_t(1000));level.process(frame,320);}
+  assert(frame[0]>1900&&frame[0]<=2000);
+  std::fill_n(frame,320,int16_t(100));frame[0]=-32768;
+  level.process(frame,320);assert(frame[0]>=-13500&&frame[0]<-13000);
+  level.reset();std::fill_n(frame,320,int16_t(50));level.process(frame,320);assert(frame[0]==50);
+  puts("FMO RX loudness: silence, noise floor, bounded increase, clip protection, stream reset PASS");
+ }
  puts("FMO station snapshots: signed updates/tampering, legacy cache, CRC/UID/key/window binding, expiry/compaction and native/web rendering PASS");
  sodium_memzero(sk,sizeof(sk));puts("FMO: bounded packets/CRC/lengths/fuzz, real root, key-bound certificate chains, tampering/expiry/duplicates and SAS proof PASS");
 }
@@ -771,6 +872,8 @@ prefix=r'''#include <atomic>
 #include <algorithm>
 #include <sys/select.h>
 #include <cerrno>
+std::atomic<uint32_t> dm_peer_uid{0};
+std::atomic<bool> dm_hangup{false};
 std::atomic<bool> talk_requested{true},stop_requested{false},running{true},ptt_released{false};
 std::string written;std::vector<int> send_plan;size_t send_at=0;unsigned send_waits=0;
 int test_send(int,const char *data,size_t n,int){int result=send_at<send_plan.size()?send_plan[send_at++]:int(n);if(result<0){errno=result==-2?EAGAIN:result==-3?EINTR:ECONNRESET;return -1;}result=std::min<int>(result,n);written.append(data,result);return result;}
@@ -790,9 +893,10 @@ bool save_stamp_config(const StampConfig &cfg){stored_stamp=cfg;return true;}
 StampLoad load_custom_stamp_image(const StampConfig &,uint8_t *){return StampLoad::Missing;}
 StampLoad load_peer_stamps(PeerStamps *out){*out=stored_peer_stamps;return StampLoad::Ready;}
 bool save_peer_stamps(const PeerStamps &s){stored_peer_stamps=s;return true;}
-bool legacy_identity_available(std::string *,uint32_t *){return false;}
+bool legacy_identity_available(std::string *,uint32_t *,bool *){return false;}
 const char *PeerStamps::find(const char *call)const{for(unsigned i=0;i<count;++i)if(!strcmp(entries[i].callsign,call))return entries[i].style_id;return nullptr;}
 bool stamp_is_custom_style(const char *s){return s&&!strcmp(s,"CUSTOM");}
+bool cloud_stamp_id(const char *s){return s&&strlen(s)==4&&s[0]!='G';}
 int stamp_builtin_index(const char *s){if(!s||s[0]!='G'||strlen(s)!=4)return -1;int n=(s[1]-'0')*100+(s[2]-'0')*10+(s[3]-'0');return (n>=1&&n<=12)?n-1:-1;}
 unsigned stamp_fallback_index(const char *s){unsigned h=0;for(;s&&*s;++s)h=h*31+unsigned(*s);return h%kBuiltinStampCount;}
 const char *stamp_builtin_id(unsigned i){static const char *ids[]={"G001","G002","G003","G004","G005","G006","G007","G008","G009","G010","G011","G012"};return ids[i%12];}
@@ -809,6 +913,7 @@ bool mock_stamp_shown=false,mock_stamp_custom=false;unsigned mock_stamp_builtin=
 void stamp_widget_hide(){mock_stamp_shown=false;mock_stamp_custom=false;}
 void stamp_widget_show_builtin(unsigned idx,uint32_t){mock_stamp_shown=true;mock_stamp_custom=false;mock_stamp_builtin=idx;}
 void stamp_widget_show(const uint8_t *,uint32_t){mock_stamp_shown=true;mock_stamp_custom=true;}
+bool stamp_widget_show_cloud(const char *id,uint32_t){return fmo::cloud_stamp_id(id);}
 std::atomic<fmo::MqttConnection> mqtt_connection{fmo::MqttConnection::Connecting};
 void ui_apply_mode(fmo::Page,const char * =nullptr){}
 void ui_apply_hero_state(bool,bool,bool,bool){}
@@ -844,7 +949,7 @@ int navigated=-1;void app_registry_switch_to(int id){navigated=id;if(mock_worker
 
 int mock_close(int fd){mock_fd_closed=fd;return 0;}
 #define close mock_close
-'''+production_function('bool restart_discovery(')+'\n'+production_function('void discovery_retry_view(')+'\n'+production_function('void stop_capture(')+'\n'+production_function('void cleanup_session(')+'\n'+production_function('fmo::SessionRevocation reject_revoked_session(')+'\n#undef close\n'+production_function('int decode_radpcm(')+'\n'+production_function('void show(')+'\n'+'\n#define send test_send\n#define select test_select\n'+production_function('bool socket_write(')+'\n#undef send\n#undef select\n#define recv test_recv\n'+production_function('int socket_read(')+'\n#undef recv\n'+production_function('void short_name(')+'\n'+production_function('void station_summary(')+'\n'+production_function('void show_relay(')+'\n'+production_function('const char *discovery_rejection_message(')+'\n'+production_function('void server_list_view(')+'\n'+production_function('void favorites_view(')+'\n'+production_function('__attribute__((noinline)) const char *edit_favorite(')+'\n'+production_function('void normal_view(')+'\n'+app_source[app_source.index('constexpr const char *kMenuItems'):app_source.index('void menu_view(')]+production_function('void menu_view(')+'\n'+production_function('void broadcast_view(')+'\n'+production_function('void stamp_view(')+'\n'+production_function('void beep_view(')+'\n'+production_function('void history_view(')+'\n'+production_function('void peers_view(')+'\n'+production_function('bool receive_peer(')+'\n'+production_function('void announcement_view(')+'\n'+production_function('void message_view(')+'\n'+production_function('void move_announcement(')+'\n'+production_function('__attribute__((noinline)) bool receive_announcement_body(')+'\n'+production_function('bool receive_announcement(')+'\n'+production_function('void volume_view(')+'\n'+production_function('void adjust_volume(')+'\n'+production_function('fmo::UiAction process_controls(')+'\n'+production_function('void navigate(')+'\n'+production_function('void handle_key(')+'\n'+production_function('bool prepare_stop(')+'\n'+production_function('void key(')+'\n'
+'''+production_function('bool restart_discovery(')+'\n'+production_function('void discovery_retry_view(')+'\n'+production_function('void stop_capture(')+'\n'+production_function('void cleanup_session(')+'\n'+production_function('fmo::SessionRevocation reject_revoked_session(')+'\n#undef close\n'+production_function('int decode_radpcm(')+'\n'+production_function('void show(')+'\n'+'\n#define send test_send\n#define select test_select\n'+production_function('bool socket_write(')+'\n#undef send\n#undef select\n#define recv test_recv\n'+production_function('int socket_read(')+'\n#undef recv\n'+production_function('void short_name(')+'\n'+production_function('void station_summary(')+'\n'+production_function('void show_relay(')+'\n'+production_function('const char *discovery_rejection_message(')+'\n'+production_function('void server_list_view(')+'\n'+production_function('void favorites_view(')+'\n'+production_function('__attribute__((noinline)) const char *edit_favorite(')+'\n'+production_function('void normal_view(')+'\n'+app_source[app_source.index('constexpr const char *kMenuItems'):app_source.index('void menu_view(')]+production_function('void menu_view(')+'\n'+production_function('void broadcast_view(')+'\n'+production_function('void stamp_view(')+'\n'+production_function('void beep_view(')+'\n'+production_function('void history_view(')+'\n'+production_function('void peers_view(')+'\n'+production_function('bool receive_peer(')+'\n'+production_function('void announcement_view(')+'\n'+production_function('void message_view(')+'\n'+production_function('void active_stations_view(')+'\n'+production_function('void move_announcement(')+'\n'+production_function('__attribute__((noinline)) bool receive_announcement_body(')+'\n'+production_function('bool receive_announcement(')+'\n'+production_function('void volume_view(')+'\n'+production_function('void adjust_volume(')+'\n'+production_function('fmo::UiAction process_controls(')+'\n'+production_function('void navigate(')+'\n'+production_function('void handle_key(')+'\n'+production_function('bool prepare_stop(')+'\n'+production_function('void key(')+'\n'
 boot_prefix=app_source[app_source.index('void run(void *){'):app_source.index('    fmo::load_relay_cache(&servers,time(nullptr));',app_source.index('void run(void *){'))]
 boot_prefix=boot_prefix.replace('void run(void *){','void run_boot(void *){',1)+'    (void)capturing;(void)next_book_save;(void)next_cache_save;(void)aprs_capable;(void)revocation_epoch;(void)peer_stamps_writable;(void)peer_stamps_dirty;cleanup();running=false;vTaskSuspend(nullptr);return;\n}\n'
 boot_prefix='\n#define time boot_time\n#define fmo_root_start boot_root.c_str()\n'+boot_prefix+'\n#undef time\n#undef fmo_root_start\n'
@@ -860,7 +965,7 @@ bool save_beep_config(const BeepConfig &){return true;}
 }
 constexpr int pdTRUE=1;
 #define pdMS_TO_TICKS(ms) (ms)
-bool mock_clock_valid=false,identity_success=false;int identity_loads=0;fmo::Credential boot_identity;uint8_t *loaded_secret=nullptr;
+bool mock_clock_valid=false,identity_success=false;int identity_loads=0;fmo::Credential boot_identity;uint8_t *loaded_secret=nullptr;const uint8_t *mock_identity_secret=nullptr;
 std::string boot_root;time_t boot_time(time_t*){return 1800000000;}
 std::function<void()> wait_step;
 void home_clock_start(){}bool home_clock_valid(){return mock_clock_valid;}
@@ -881,18 +986,20 @@ bool save_crl_cache(CrlLevel level,const Credential &identity,const char *root,u
  mock_saved_crls[int(level)]={proof,proof+size};return true;
 }
 
-bool public_identity(std::string *pub,Credential *out,std::string *){pub->clear();if(!http_identity_ready)return false;*pub="public";*out=http_identity;return true;}
+bool public_identity(std::string *pub,Credential *out,std::string *,std::string * =nullptr){pub->clear();if(!http_identity_ready)return false;*pub="public";*out=http_identity;return true;}
 bool load_relay(Relay *){return false;}
 bool load_broadcast_config(BroadcastConfig *out){*out={};return true;}
 BookLoad load_contact_book(ContactBook *b){b->count=1;b->contacts[0]={3,456,1800000000,1800000010,1,100,"BG0OFF"};return BookLoad::Ready;}
 bool save_contact_book(const ContactBook &){return true;}
-bool load_identity(Credential *out,uint8_t *secret,std::string *error){assert(mock_clock_valid);++identity_loads;if(identity_success){*out=boot_identity;memset(secret,0x44,64);loaded_secret=secret;return true;}*error="请申请证书";return false;}
+bool load_identity(Credential *out,uint8_t *secret,std::string *error){assert(mock_clock_valid);++identity_loads;if(identity_success){*out=boot_identity;if(mock_identity_secret)memcpy(secret,mock_identity_secret,64);else memset(secret,0x44,64);loaded_secret=secret;return true;}if(error)*error="请申请证书";return false;}
 }
 '''
 http=(root/'components/passport_fmo/src/fmo_http.cc').read_text()
 http_status=http[http.index('esp_err_t status('):http.index('esp_err_t contact_status(')].replace('esp_err_t status(', 'esp_err_t relay_http_status(',1)
 http_prefix=r'''#include "cJSON.h"
-using esp_err_t=int;struct httpd_req_t {};
+using esp_err_t=int;
+constexpr int HTTP_GET=0,HTTP_POST=1;
+struct httpd_req_t {int method=HTTP_GET;size_t content_len=0;};
 using Json=std::unique_ptr<cJSON,decltype(&cJSON_Delete)>;
 std::string http_reply;
 bool crl_wifi=true;
@@ -909,7 +1016,7 @@ constexpr int MALLOC_CAP_8BIT=1;
 size_t heap_caps_get_free_size(int){return mock_crl_free;}size_t heap_caps_get_largest_free_block(int){return mock_crl_largest;}
 const char *ensure_ca_clock(){return mock_clock_error;}
 int fail(httpd_req_t*,const char *message,const char * =nullptr){http_error=message;return -1;}
-const char *download_crl(const char *url,uint8_t *data,size_t capacity,size_t *used){++download_calls;const auto &source=strstr(url,"root-")?crl_root_bytes:crl_user_bytes;assert(source.size()<capacity);*used=source.size();memcpy(data,source.data(),*used);return nullptr;}
+const char *download_fmo_resource(const char *url,uint8_t *data,size_t capacity,size_t *used){++download_calls;const auto &source=strstr(url,"root-")?crl_root_bytes:crl_user_bytes;assert(source.size()<capacity);*used=source.size();memcpy(data,source.data(),*used);return nullptr;}
 #define fmo_root_start crl_test_root.c_str()
 '''
 def http_function(signature):
@@ -920,7 +1027,89 @@ def http_function(signature):
   end+=1
  return http[start:end]
 crl_http_code='\n'.join(http_function(signature) for signature in ['const char *field(', 'bool provider_crl_url(', 'esp_err_t refresh_crls('])+'\n#undef fmo_root_start\n'
-source=source.replace('int main(int argc,char **argv){',cache_prefix+prefix+boot_mocks+boot_prefix+http_prefix+http_status+crl_http_prefix+crl_http_code+'\n#undef time\nint main(int argc,char **argv){')
+roll_http_prefix=r'''
+#include "fmo_roll.h"
+auto s_roll=std::make_unique<fmo::RollEvents>();
+int s_roll_lock=0;
+void portENTER_CRITICAL(int *){}
+void portEXIT_CRITICAL(int *){}
+bool authorized_roll=false;
+bool lan_token_ok(httpd_req_t*){return authorized_roll;}
+int send_unauthorized(httpd_req_t*){return 401;}
+std::string roll_cursor;
+int httpd_req_get_url_query_str(httpd_req_t*,char *,size_t){return roll_cursor.empty()?-1:ESP_OK;}
+int httpd_query_key_value(const char *,const char *,char *out,size_t cap){
+    if(roll_cursor.size()>=cap)return -1;
+    std::snprintf(out,cap,"%s",roll_cursor.c_str());
+    return ESP_OK;
+}
+'''
+mute_enum=next(line for line in (root/'components/passport_fmo/src/fmo_http.h').read_text().splitlines()
+               if line.startswith('enum class FmoMuteResult'))
+mute_http_mock=r'''
+std::string mute_body;
+size_t mute_read_at=0;
+int mute_dispatches=0;
+int httpd_req_recv(httpd_req_t*,char *out,size_t length){
+    const size_t chunk=std::min<size_t>(length,8);
+    if(mute_read_at+chunk>mute_body.size())return -1;
+    std::memcpy(out,mute_body.data()+mute_read_at,chunk);mute_read_at+=chunk;
+    return static_cast<int>(chunk);
+}
+bool fmo_app_get_mutes(char (&calls)[32][13],unsigned *count,bool *known,unsigned *relay_session){
+    *count=1;*known=true;*relay_session=27;
+    std::strcpy(calls[0],"BG1BAD");
+    return true;
+}
+FmoMuteResult fmo_app_change_mute(const char *call,bool add,unsigned relay_session){
+    ++mute_dispatches;
+    assert(!std::strcmp(call,"BG1BAD")&&!add);
+    return relay_session==27?FmoMuteResult::Submitted:FmoMuteResult::RelayChanged;
+}
+'''
+roll_http_tests=r'''
+ assert(handler_roll(nullptr)==401);
+ assert(handler_roll_mute(nullptr)==401&&mute_dispatches==0);
+ authorized_roll=true;
+ fmo::RollEvent event{};
+ event.utc=1800000000;std::strcpy(event.call,"BE6QJJ");
+ s_roll->heard(30,101,event);
+ assert(s_roll->seq==0);
+ s_roll->active=true;
+ s_roll->heard(30,101,event);
+ s_roll->heard(30,101,event);
+ assert(s_roll->seq==1);
+ assert(handler_roll(nullptr)==0);
+ assert(http_reply==R"JSON({"now":1800000000,"seq":1,"evt":[{"s":1,"c":"BE6QJJ","t":1800000000}]})JSON");
+ std::strcpy(event.rig,"Handheld");
+ for(uint32_t stream=102;stream<=120;++stream)s_roll->heard(30,stream,event);
+ assert(s_roll->seq==20&&s_roll->events[s_roll->next].seq==5);
+ roll_cursor="18";
+ assert(handler_roll(nullptr)==0);
+ assert(http_reply.find("\"s\":18")==std::string::npos&&http_reply.find("\"s\":19")!=std::string::npos);
+ assert(http_reply.find("\"r\":\"Handheld\"")!=std::string::npos);
+ roll_cursor="20";assert(handler_roll(nullptr)==0&&http_reply.find("\"evt\":[]")!=std::string::npos);
+ roll_cursor="21";assert(handler_roll(nullptr)==0&&http_reply.find("\"s\":5")!=std::string::npos);
+ roll_cursor="-1";assert(handler_roll(nullptr)==-1);
+ httpd_req_t mute_request;
+ assert(handler_roll_mute(&mute_request)==0&&http_reply.find("BG1BAD")!=std::string::npos);
+ const auto post_mute=[&](const char *body){
+    mute_body=body;mute_read_at=0;
+    mute_request.method=HTTP_POST;mute_request.content_len=mute_body.size();
+    return handler_roll_mute(&mute_request);
+ };
+ assert(post_mute(R"({"call":"BG1/+","op":"del","session":27})")==-1&&mute_dispatches==0);
+ assert(post_mute(R"({"call":"BG1BAD","op":"del","session":26})")==-1&&mute_dispatches==1);
+ assert(post_mute(R"({"call":"BG1BAD","op":"del","session":27})")==0&&mute_dispatches==2);
+ assert(http_reply.find("\"submitted\":true")!=std::string::npos);
+ puts("FMO roll call: authorized poll, duplicate media, ring eviction, cursor and metadata PASS");
+'''
+source=source.replace('int main(int argc,char **argv){',
+                      cache_prefix+prefix+boot_mocks+boot_prefix+http_prefix+http_status+
+                      crl_http_prefix+crl_http_code+roll_http_prefix+http_function('esp_err_t handler_roll(')+http_function('esp_err_t handler_admin_ticket(')+mute_enum+mute_http_mock+
+                      http_function('esp_err_t handler_roll_mute(')+
+                      '\n#undef time\nint main(int argc,char **argv){'+roll_http_tests)
+
 source=source.replace(' sodium_memzero(sk,sizeof(sk));puts(',r'''
  uint8_t adpcm[328]{};adpcm[6]=64;adpcm[7]=1;memset(adpcm+8,0x77,320);int16_t pcm[640];
  Frame adpcm_frame{2,adpcm,328,1};assert(decode_radpcm(adpcm_frame,pcm)==640);
@@ -969,7 +1158,7 @@ source=source.replace(' sodium_memzero(sk,sizeof(sk));puts(',r'''
  stop_requested=false;running=true;mock_clock_valid=false;identity_loads=0;next_requested=previous_requested=0;menu_requested=back_requested=switch_requested=false;normal_view();step=0;
  wait_step=[&](){switch(++step){
   case 1:key(BSP_BTN_DOWN,BTN_EVT_CLICK,0);break;
-  case 2:for(int i=0;i<13;++i)key(BSP_BTN_UP,BTN_EVT_CLICK,0);key(BSP_BTN_OK,BTN_EVT_CLICK,0);break;
+  case 2:for(unsigned i=0;i<kMenuSize-5;++i)key(BSP_BTN_UP,BTN_EVT_CLICK,0);key(BSP_BTN_OK,BTN_EVT_CLICK,0);break;
   default:assert(false);
  }};
  try{run_boot(nullptr);assert(false);}catch(const Parked&){}
@@ -1146,6 +1335,30 @@ with tempfile.TemporaryDirectory(prefix='passport-fmo-') as d:
  (p/'station.event.utf8.joint').write_text(utf8_joint);(p/'station.event.utf8.status').write_bytes(b'BG0SRV-15>APFMO4,TCPIP*:>'+raw)
  station_values[-3]=6
  (p/'station.updated').write_text(announcement[:announcement.rfind('SIG:')].replace('U5/200','U6/200')+'SIG:'+b64(station_key.sign(cb(station_values))))
+ migration_message='|'.join(('FMO-CERT-MIGRATE-V1',b64(upk),b64(pk(key(4))),'BG0TEST',str(now)))
+ (p/'bundle.migration').write_text(b64(uk.sign(migration_message.encode())))
+ import copy
+ ent_issuer=9610002
+ ent_issuer_tbs=it.copy()
+ ent_issuer_tbs[3]=ent_issuer
+ ent_intermediate=copy.deepcopy(i)
+ ent_intermediate['sn']=ent_issuer
+ sign(ent_intermediate,ent_issuer_tbs,rk)
+ ent_user_tbs=ut.copy()
+ ent_user_tbs[3]=ent_issuer
+ ent_user=copy.deepcopy(u)
+ ent_user['issuerSn']=ent_issuer
+ sign(ent_user,ent_user_tbs,ik)
+ def make_ent(features=2,days=1,issued=now-30,device=upk):
+  payload=struct.pack('<4sBBHII32s',b'FMOE',1,features,days,issued,ent_issuer,device)
+  return payload+ik.sign(payload)
+ (p/'bundle.ent.chain').write_text(json.dumps([ent_intermediate,ent_user]))
+ for name,value in {'':make_ent(),'.stamp':make_ent(features=1),'.wrong-device':make_ent(device=pk(key(4))),
+                    '.expired':make_ent(issued=now-86401),'.future':make_ent(issued=now+1),
+                    '.oversized':make_ent()+b'A','.bad-sig':make_ent()[:48]+bytes(64)}.items():
+  (p/('bundle.ent'+name)).write_bytes(value)
+ admin_payload=hashlib.sha256(cb(ut)).digest()+struct.pack('>Q',now)
+ (p/'bundle.admin-ticket').write_text(b64(admin_payload+uk.sign(admin_payload)))
  subprocess.run(['c++','-std=c++17','-pthread','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fsanitize=address,undefined','-g','-Imain','-Icomponents/passport_fmo/src','-Itests/vendor/cjson',str(p/'test.cc'),'components/passport_fmo/src/fmo_wire.cc','components/passport_fmo/src/fmo_crypto.cc','components/passport_fmo/src/fmo_revocation_service.cc','components/passport_fmo/src/fmo_aprs.cc','tests/vendor/cjson/cJSON.c','-lsodium','-o',str(p/'test')],cwd=root,check=True)
  subprocess.run([str(p/'test'),str(p/'root.json'),str(p/'bundle'),str(p/'seed'),str(p/'password'),str(p/'packet'),str(p/'station')],cwd=root,check=True)
  for name in ('large165','large256'):
@@ -1158,6 +1371,14 @@ with tempfile.TemporaryDirectory(prefix='passport-fmo-') as d:
  auth=json.loads(un64((p/'password').read_text()));assert auth['certPackage']['userCert']==u
  proof=['FMO',4,'serverAuthorizerReqHttp',456,'BG0SRV',456,'user','relay.example.test',1883,bytes([7])*32,now,hashlib.sha256(cb(ut)).digest()]
  uk.public_key().verify(un64(auth['proof']['signature']),cb(proof))
+ for suffix,role,uid in [('owner','super',123),('same-uid','user',123),('same-fp','user',456)]:
+  proof=json.loads(un64((p/('password.'+suffix)).read_text()))
+  assert proof['role']==role and proof['targetUID']==uid
+  relay_fingerprint=un64(proof['serverFingerprint'])
+  assert (relay_fingerprint==hashlib.sha256(cb(ut)).digest())==(suffix!='same-uid')
+  fields=['FMO',4,'serverAuthorizerReqHttp',uid,'BG0SRV',uid,role,'relay.example.test',1883,
+          relay_fingerprint,now,hashlib.sha256(cb(ut)).digest()]
+  Ed25519PublicKey.from_public_bytes(upk).verify(un64(proof['proof']['signature']),cb(fields))
  print('Independent Python CBOR/Ed25519 verification of generated SAS login proof: PASS')
  for suffix,kind in [('cq','CQ'),('beacon','BEACON')]:
   raw=(p/('password.'+suffix)).read_bytes();assert raw.endswith(b'\r\n') and len(raw)<=512

@@ -46,10 +46,12 @@ bool frame_ok_rx(const Frame &f) {
         (f.codec==2 && f.size>=16 && f.size<=328 && f.data[4]<=88));
 }
 }
-uint32_t crc32(const uint8_t *p, size_t n) {
-    uint32_t c=0xffffffffu;
+uint32_t crc32_update(uint32_t c, const uint8_t *p, size_t n) {
     while(n--) { c^=*p++; for(unsigned i=0;i<8;++i)c=(c>>1)^(0xedb88320u&(0u-(c&1))); }
-    return ~c;
+    return c;
+}
+uint32_t crc32(const uint8_t *p, size_t n) {
+    return ~crc32_update(0xffffffffu,p,n);
 }
 bool parse_packet(const uint8_t *p, size_t n, Packet *out) {
     if (!out) return false;

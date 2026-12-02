@@ -22,6 +22,17 @@ struct StationStatus {
 };
 std::string base64url(const uint8_t *data, size_t size);
 bool unbase64(const char *text, uint8_t *out, size_t capacity, size_t *size);
+inline constexpr size_t kEntitlementBytes=112;
+// Caller supplies the currently verified device certificate chain.
+inline constexpr uint8_t kEntitlementDirectCall=0x02;
+struct Entitlement {uint32_t expires=0;uint8_t features=0;};
+Entitlement verify_entitlement(const uint8_t *ticket,size_t size,const Credential &identity,uint32_t now);
+struct MigrationProof {
+    std::string old_pk,new_pk,call,timestamp,signature;
+};
+// FMO Passport 0.6.17 migration proof; only the old local key signs.
+bool make_migration_proof(const uint8_t old_secret[64],const uint8_t new_public[32],
+                          const char *callsign,uint32_t now,MigrationProof *out);
 // Accept public certificates only; any private material in a provider bundle is ignored.
 // Both signatures, the pinned root, local key binding, time and UID constraints are verified.
 bool verify_bundle(const uint8_t *data, size_t size, const char *root_json,
@@ -50,6 +61,8 @@ bool verify_root_crl(const uint8_t *data,size_t size,const Credential &identity,
 bool verify_crl_proof(const uint8_t *data,size_t size,bool root_crl,const Credential &identity,
                       const char *root_json,uint32_t now,uint32_t minimum_number,
                       CrlStatus *status,bool allow_stale=false);
+// The identity must come from the verified local credential store.
+bool make_admin_ticket(const Credential &identity,const uint8_t secret[64],uint64_t now,std::string *out);
 bool auth_password(const Credential &credential, const uint8_t secret_key[64],
                    const Relay &relay, uint32_t now, std::string *out);
 // Built-in FMO Passport guest fallback relay (fmo.simy.asia:1883, HS256 guest-jwt).

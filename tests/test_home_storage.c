@@ -87,6 +87,13 @@ int main(void) {
     assert(ensure_spiffs() == ESP_ERR_NO_MEM && format_calls == 0 && reads == 0);
     mount_error = ESP_FAIL;
 
+    // A plugin reading or staging optional data may prohibit formatting.
+    reset();
+    first_byte = 0x7f;
+    assert(home_profile_storage_acquire(false) == ESP_FAIL);
+    assert(mount_calls == 2 && format_calls == 0 && reads == 0 && commits == 0);
+    assert(!strcmp(cards_order, "0a1b"));
+
     // A failed format keeps the indices and retries on the next call.
     reset();
     format_fails = true;

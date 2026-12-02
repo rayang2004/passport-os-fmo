@@ -69,14 +69,6 @@ struct StorageRelease {
     ~StorageRelease() { fmo_storage_release(); }
 };
 
-uint32_t crc32_update(uint32_t state, const uint8_t *p, size_t n) {
-    uint32_t c = state;
-    while (n--) {
-        c ^= *p++;
-        for (unsigned i = 0; i < 8; ++i) c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
-    }
-    return c;
-}
 
 bool verify_beep_file(const std::string &path, uint8_t expected_id, uint32_t expected_samples, uint32_t expected_crc) {
     struct stat st{};
@@ -230,9 +222,10 @@ const char *beep_cloud_name(uint8_t id) {
         case 5: return "牛叫";
         case 6: return "鸭子叫";
         case 101: return "mdc1200尾音";
-        case 102: return "比卡丘";
+        case 102: return "阿豆提示音";
         case 103: return "OK了";
         case 104: return "港警信令音";
+        case 105: return "KBK定制";
         default: return nullptr;
     }
 }

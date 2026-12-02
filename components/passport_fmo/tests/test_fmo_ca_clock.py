@@ -20,7 +20,7 @@ prelude=r'''
 #include <string>
 #include <vector>
 #include <sys/time.h>
-constexpr int ESP_OK=0,ESP_FAIL=-1,HTTP_GET=0,HTTP_POST=1,HTTP_METHOD_GET=0,HTTP_METHOD_POST=1,SNTP_OPMODE_POLL=1,ESP_SNTP_OPMODE_POLL=1;
+[[maybe_unused]] constexpr int ESP_OK=0,ESP_FAIL=-1,HTTP_GET=0,HTTP_POST=1,HTTP_METHOD_GET=0,HTTP_METHOD_POST=1,SNTP_OPMODE_POLL=1,ESP_SNTP_OPMODE_POLL=1;
 #define ESP_LOGI(...) do{}while(0)
 #define CLOCK_EPOCH_MIN 1700000000LL
 #define pdMS_TO_TICKS(ms) (ms)
@@ -31,7 +31,8 @@ int starts=0,stops=0,delays=0,sync_after=0,disconnect_after=0,identity_reads=0;
 int opens=0,closes=0,writes=0,fetches=0,recv_calls=0,max_write=9999,close_headers=0;
 int64_t mono=0,write_delay=0,recv_delay=0;time_t wall=1800000000;
 bool fail_recv=false,fail_write=false,fail_open=false;
-std::string failure,reply,request_url;
+std::string failure,reply,request_url,entitlement_seen;
+int entitlement_writes=0;
 void (*clock_callback)(timeval*)=nullptr;
 time_t fake_time(time_t*){return wall;}
 int64_t esp_timer_get_time(){return mono;}
@@ -71,13 +72,19 @@ namespace fmo {
 struct Credential {uint32_t uid=0;uint8_t fingerprint[32]{};};
 bool public_identity(std::string *pub,Credential *c,std::string*){assert(wall>1700000000);++identity_reads;*pub=has_identity?"public-key":"";c->uid=has_identity?123:0;return has_identity;}
 std::string base64url(const uint8_t*,size_t){return "fingerprint";}
+bool store_direct_call_entitlement(const Credential &c,const char *token,uint32_t){
+ assert(c.uid==123);++entitlement_writes;entitlement_seen=token?token:"clear";return true;
 }
-void reset(){station_ip=true;ntp_running=false;has_identity=true;starts=stops=delays=sync_after=disconnect_after=identity_reads=opens=closes=writes=fetches=recv_calls=0;max_write=9999;close_headers=0;mono=write_delay=recv_delay=0;wall=1800000000;fail_recv=fail_write=fail_open=false;failure.clear();reply.clear();request_url.clear();client=Client{};clock_callback=nullptr;busy=false;}
+}
+void reset(){entitlement_writes=0;entitlement_seen.clear();station_ip=true;ntp_running=false;has_identity=true;starts=stops=delays=sync_after=disconnect_after=identity_reads=opens=closes=writes=fetches=recv_calls=0;max_write=9999;close_headers=0;mono=write_delay=recv_delay=0;wall=1800000000;fail_recv=fail_write=fail_open=false;failure.clear();reply.clear();request_url.clear();client=Client{};clock_callback=nullptr;busy=false;}
 '''
 busy_type=function(http,'struct Busy ')
 prelude=prelude.replace('BUSY_TYPE',busy_type+';')
 clock_code='\n#define time fake_time\n'+'\n'.join(function(clock,s) for s in ['static void on_time_sync(', 'void home_clock_start(', 'bool home_clock_running(', 'void home_clock_stop(', 'bool home_clock_valid('])+'\n#undef time\n'
-body='#include "fmo_host_bridge.h"\n'+'\n'.join(function(http,s) for s in ['esp_err_t ca_fail(', 'const char *ensure_ca_clock(', 'const char *forward_photo(', 'esp_err_t fmo_http_ca('])
+body='#include "fmo_host_bridge.h"\n#include <cJSON.h>\n#include <memory>\n'
+body+='using Json=std::unique_ptr<cJSON,decltype(&cJSON_Delete)>;\n'
+body+='\n'.join(function(http,s) for s in ['const char *field(', 'esp_err_t ca_fail(', 'const char *ensure_ca_clock(',
+     'const char *forward_photo(', 'void sync_direct_call_entitlement(', 'esp_err_t fmo_http_ca('])
 main=r'''
 int main(){
  httpd_req_t get;
@@ -90,6 +97,12 @@ int main(){
  reset();station_ip=false;wall=0;assert(fmo_http_ca(&get)==-1&&!busy&&!starts&&!opens&&!identity_reads);
  reset();has_identity=false;assert(fmo_http_ca(&get)==-1&&!busy&&!opens&&!starts);
  reset();fail_open=true;assert(fmo_http_ca(&get)==-1&&!busy&&opens==1&&closes==1&&!writes);
+ reset();client.response=R"({"state":"ready","ent":"signed"})";
+ assert(fmo_http_ca(&get)==0&&entitlement_writes==1&&entitlement_seen=="signed");
+ reset();client.response=R"({"ent":"signed","entRevoked":true})";
+ assert(fmo_http_ca(&get)==0&&entitlement_writes==1&&entitlement_seen=="clear");
+ reset();client.response=R"({"entRevoked":"true"})";
+ assert(fmo_http_ca(&get)==0&&entitlement_writes==0);
  httpd_req_t post;post.method=HTTP_POST;post.body.assign(1301,'p');post.content_len=post.body.size();
  reset();max_write=7;assert(fmo_http_ca(&post)==0&&!busy&&client.sent==post.body&&recv_calls==3&&writes>3&&fetches==1&&closes==1);
  reset();post.at=0;max_write=1;write_delay=12000000;assert(fmo_http_ca(&post)==-1&&!busy&&writes==6&&mono<90000000&&fetches==0&&closes==1&&failure.find("超时")!=std::string::npos); // Old once-per-chunk deadline stalls >100 minutes.
@@ -103,7 +116,7 @@ int main(){
 '''
 with tempfile.TemporaryDirectory(prefix='fmo-ca-clock-') as d:
  p=Path(d);(p/'test.cc').write_text(prelude+clock_code+body+main)
- subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fsanitize=address,undefined','-g','-Icomponents/passport_fmo/src',str(p/'test.cc'),'-o',str(p/'test')],cwd=root,check=True)
+ subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fsanitize=address,undefined','-g','-Icomponents/passport_fmo/src','-Itests/vendor/cjson',str(p/'test.cc'),'tests/vendor/cjson/cJSON.c','-o',str(p/'test')],cwd=root,check=True)
  subprocess.run([str(p/'test')],cwd=root,check=True)
 
 # Exercise the actual bounded CRL transport independently of CA/photo mocks.
@@ -116,22 +129,24 @@ download_prelude=download_prelude.replace('is_complete_data_received(Client*){re
 download_main=r'''
 int main(){
  std::vector<uint8_t> buffer(32769);size_t used=0;const char *url="https://fmo.simy.live/ca/crl/test.json";
- reset();client.response.assign(20397,'a');assert(!download_crl(url,buffer.data(),buffer.size(),&used)&&used==20397&&closes==1&&writes==0);
- reset();declared=0;read_limit=7;client.response.assign(32768,'b');assert(!download_crl(url,buffer.data(),buffer.size(),&used)&&used==32768&&closes==1);
- reset();declared=0;client.response.assign(32769,'c');assert(download_crl(url,buffer.data(),buffer.size(),&used)&&used==32769&&closes==1);
- reset();declared=40000;assert(download_crl(url,buffer.data(),buffer.size(),&used)&&used==0&&closes==1);
- reset();declared=-1;assert(download_crl(url,buffer.data(),buffer.size(),&used)&&used==0&&closes==1);
- reset();declared=-2;response_code=302;assert(download_crl(url,buffer.data(),buffer.size(),&used)&&used==0&&closes==1);
- reset();response_code=200;complete=false;assert(download_crl(url,buffer.data(),buffer.size(),&used)&&closes==1);
- reset();complete=true;bad_read=true;assert(download_crl(url,buffer.data(),buffer.size(),&used)&&closes==1);
- reset();bad_read=false;fail_open=true;assert(download_crl(url,buffer.data(),buffer.size(),&used)&&closes==1);
- reset();fail_init=true;assert(download_crl(url,buffer.data(),buffer.size(),&used)&&closes==0);
- reset();fail_init=false;station_ip=false;assert(download_crl(url,buffer.data(),buffer.size(),&used)&&used==0&&closes==1);
- reset();read_limit=512;client.response.assign(2000,'d');read_pause=12000000;assert(download_crl(url,buffer.data(),buffer.size(),&used)&&used==1024&&closes==1);
+ reset();client.response.assign(20397,'a');assert(!download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&used==20397&&closes==1&&writes==0);
+ reset();declared=0;read_limit=7;client.response.assign(32768,'b');assert(!download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&used==32768&&closes==1);
+ reset();declared=0;client.response.assign(32769,'c');assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&used==32769&&closes==1);
+ reset();declared=40000;assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&used==0&&closes==1);
+ reset();declared=8193;assert(download_fmo_resource(url,buffer.data(),8193,&used)&&used==0&&closes==1);
+ reset();declared=0;client.response.assign(8193,'e');assert(download_fmo_resource(url,buffer.data(),8193,&used)&&used==8193&&closes==1);
+ reset();declared=-1;assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&used==0&&closes==1);
+ reset();declared=-2;response_code=302;assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&used==0&&closes==1);
+ reset();response_code=200;complete=false;assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&closes==1);
+ reset();complete=true;bad_read=true;assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&closes==1);
+ reset();bad_read=false;fail_open=true;assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&closes==1);
+ reset();fail_init=true;assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&closes==0);
+ reset();fail_init=false;station_ip=false;assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&used==0&&closes==1);
+ reset();read_limit=512;client.response.assign(2000,'d');read_pause=12000000;assert(download_fmo_resource(url,buffer.data(),buffer.size(),&used)&&used==1024&&closes==1);
  puts("FMO CRL HTTPS: real helper, verified TLS/no redirects, 20KB/32KB, partial/chunked reads, size/time bounds, disconnect/truncation/status/init/open/read failures and cleanup PASS");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='fmo-crl-download-') as d:
- p=Path(d);(p/'test.cc').write_text(download_prelude+function(http,'const char *download_crl(')+download_main)
+ p=Path(d);(p/'test.cc').write_text(download_prelude+function(http,'const char *download_fmo_resource(')+download_main)
  subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fsanitize=address,undefined','-g','-Icomponents/passport_fmo/src',str(p/'test.cc'),'-o',str(p/'test')],cwd=root,check=True)
  subprocess.run([str(p/'test')],cwd=root,check=True)

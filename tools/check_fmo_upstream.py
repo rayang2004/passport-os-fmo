@@ -44,6 +44,9 @@ def inspect_application(data,reference):
     return {'status':'checked','embedded_version':version,'application_offset':offset,
             'application_sha256':digest,
             'application_matches_reference':digest==reference.get('reference_application_sha256'),
+            'application_matches_target':(version==reference.get('target_version')==
+                                          reference.get('ota_reference_version') and
+                                          digest==reference.get('ota_reference_application_sha256')),
             'target_version':reference.get('target_version'),
             'target_version_matches':version==reference.get('target_version')}
 
@@ -147,10 +150,14 @@ def inspect_ota(reference,payload):
             or type(size) is not int or not 0<size<=MAX_FIRMWARE_BYTES
             or not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha)):
         raise ValueError('OTA 版本、大小或 SHA256 无效')
+    matches_reference=sha==reference['ota_reference_application_sha256']
+    if matches_reference and (version!=reference['ota_reference_version'] or
+                              size!=reference['ota_reference_application_bytes']):
+        raise ValueError('OTA 清单与同哈希参考制品的版本或大小不一致')
     url=resolve_release_url(reference['ota_manifest_url'],payload.get('url'))
     return {'status':'checked','manifest_version':version,'download_url':url,
             'upstream_firmware_bytes':size,'upstream_firmware_sha256':sha,
-            'update_available':sha!=reference['ota_reference_application_sha256']}
+            'update_available':not matches_reference}
 
 def inspect_ota_image(reference,release,data):
     image=inspect_image(data,release,reference)

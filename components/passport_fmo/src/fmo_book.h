@@ -17,4 +17,19 @@ enum class BookLoad { Ready, Missing, Unavailable };
 // Unavailable includes corruption: the caller must not overwrite that book.
 BookLoad load_contact_book(ContactBook *book);
 bool save_contact_book(const ContactBook &book);
+
+enum class LinkQsoLogKind : uint8_t { PeerConfirmed=1, ReplyBrokerAck=2 };
+struct LinkQsoLogEntry {
+    uint32_t local_uid=0,peer_uid=0,relay_uid=0,utc=0,request_utc=0;
+    char callsign[16]{};
+    LinkQsoLogKind kind=LinkQsoLogKind::PeerConfirmed;
+};
+struct LinkQsoLog {
+    static constexpr unsigned capacity=32;
+    LinkQsoLogEntry entries[capacity]{};
+    unsigned count=0;
+};
+enum class LinkQsoLogSave { Saved, Duplicate, Unavailable };
+BookLoad load_link_qso_log(LinkQsoLog *log);
+LinkQsoLogSave append_link_qso_log(const LinkQsoLogEntry &entry);
 }

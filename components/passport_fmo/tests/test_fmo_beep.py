@@ -306,7 +306,7 @@ int main() {{
         "if","for","while","switch","catch","return","typeof","new","Error","Number","String",
         "Boolean","Array","Object","Math","Date","JSON","Blob","File","FileReader","URL",
         "Image","Audio","Set","Uint8Array","Int16Array","Float32Array","DataView","ArrayBuffer",
-        "TextEncoder","TextDecoder","URLSearchParams","Promise","Option","AudioContext",
+        "TextEncoder","TextDecoder","URLSearchParams","Promise","Option","AudioContext","AbortController","Map",
         "OfflineAudioContext","setTimeout","clearTimeout","fetch","encodeURIComponent",
         "decodeURIComponent","parseInt","parseFloat","isNaN","isFinite","atob","btoa",
         "console","alert","confirm","Function","async","fn","work","resolve","reject","AC","OAC",

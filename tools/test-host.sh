@@ -166,6 +166,7 @@ python3 tests/test_media_startup.py
 "$test_dir/netease-performance"
 python3 tests/test_audio_focus.py
 if [ -d components/passport_fmo/tests ]; then
+    node components/passport_fmo/tests/test_fmo_card.js
     for plugin_test in components/passport_fmo/tests/test_fmo*.py; do
         python3 "$plugin_test"
     done
