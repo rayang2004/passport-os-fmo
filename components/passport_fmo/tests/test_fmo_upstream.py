@@ -60,8 +60,10 @@ ota={'version':reference['ota_reference_version'],'size':reference['ota_referenc
      'sha256':reference['ota_reference_application_sha256'],
      'url':f"https://fmo.simy.live/fw/fmo-passport-v{reference['ota_reference_version']}.bin"}
 assert module.inspect_ota(reference,ota)['update_available'] is False
-assert module.inspect_ota(reference,dict(ota,version='0.6.20',sha256='b'*64))['update_available']
-for invalid in ({'size':True},{'size':1},{'version':'0.6.20'},{'version':'0.6.11/1'},{'url':'http://fmo.simy.live/fw/image.bin'},
+parts=reference['ota_reference_version'].split('.')
+next_version=f'{parts[0]}.{parts[1]}.{int(parts[2])+1}'
+assert module.inspect_ota(reference,dict(ota,version=next_version,sha256='b'*64))['update_available']
+for invalid in ({'size':True},{'size':1},{'version':next_version},{'version':'0.6.11/1'},{'url':'http://fmo.simy.live/fw/image.bin'},
                 {'url':'https://fmo.simy.live.example/fw/image.bin'},{'sha256':'short'}):
  try:module.inspect_ota(reference,dict(ota,**invalid));raise AssertionError('invalid OTA manifest accepted')
  except ValueError:pass

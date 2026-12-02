@@ -1185,6 +1185,20 @@ stop_requested=false;running=true;mock_clock_valid=true;identity_success=true;bo
  Relay interop{};uint32_t interop_until=0,interop_issuer=0;StationStatus interop_status{};
  assert(interop_station_announcement(unknown_frame.data(),unknown_frame.size(),1800000000,&interop,&interop_until,&interop_status,&interop_issuer));
  assert(interop_issuer==9999&&interop.uid==150&&interop.port==1883&&!strcmp(interop.callsign,"BG0SRV")&&!strcmp(interop.host,"relay.example.test")&&interop_status.online==5&&interop_status.peak==200&&interop_until==1800001200);
+ {
+  // FMO Passport v0.6.20: 64-bit issuerSn must report UnknownIssuer (not Malformed)
+  // and preserve the full 64-bit CBOR issuerSn bytes in serverFingerprint.
+  auto issuer64_frame=read((std::string(argv[6])+".issuer64").c_str());
+  auto issuer64_fp=read((std::string(argv[6])+".issuer64.fp").c_str());
+  assert(issuer64_fp.size()==32);
+  Relay r64{};uint32_t u64=0,iss64=0;StationStatus st64{};StationRejection rej64=StationRejection::None;
+  assert(!station_announcement(issuer64_frame.data(),issuer64_frame.size(),c,root.c_str(),1800000000,&r64,&u64,&st64,&rej64,nullptr,&iss64));
+  assert(rej64==StationRejection::UnknownIssuer&&iss64==UINT32_MAX);
+  r64={};u64=0;iss64=0;st64={};
+  assert(interop_station_announcement(issuer64_frame.data(),issuer64_frame.size(),1800000000,&r64,&u64,&st64,&iss64));
+  assert(iss64==UINT32_MAX&&r64.uid==150&&r64.port==1883&&!strcmp(r64.callsign,"BG0SRV"));
+  assert(!memcmp(r64.fingerprint,issuer64_fp.data(),32));
+ }
  auto tampered_interop=unknown_frame;const auto sig_at=tampered_interop.rfind("SIG:")+10;tampered_interop[sig_at]=(tampered_interop[sig_at]=='A'?'B':'A');
  assert(!interop_station_announcement(tampered_interop.data(),tampered_interop.size(),1800000000,&interop));
  auto renamed_interop=unknown_frame;const auto name_at=renamed_interop.find("Test Relay");renamed_interop[name_at]='B';
@@ -1253,12 +1267,13 @@ with tempfile.TemporaryDirectory(prefix='passport-fmo-') as d:
  station_values=['FMO',4,'STATION','BG0SRV',15,'3037.98N','11932.20E',hashlib.sha256(station_blob).digest(),'CN','Test Relay','relay.example.test',1883,500,5,200,now//600]
  announcement='BG0SRV-15>APFMO4,TCPIP*:=3037.98N/11932.20EI FMO-V4,STATION,CERT:'+b64(station_blob)+',CN,Test Relay,relay.example.test,P1883,F500KM,U5/200,SIG:'+b64(station_key.sign(cb(station_values)))
  (p/'station').write_text(announcement)
- for suffix,issuer,bad_signature in [('unknown-issuer',9999,False),('bad-certificate',2,True)]:
+ for suffix,issuer,bad_signature in [('unknown-issuer',9999,False),('bad-certificate',2,True),('issuer64',0x100000007,False)]:
   values=station_tbs.copy();values[3]=issuer;ca_signature=ik.sign(cb(values))
   if bad_signature:ca_signature=bytes([ca_signature[0]^1])+ca_signature[1:]
   blob=cb(values+[ca_signature]);message=station_values.copy();message[7]=hashlib.sha256(blob).digest()
   frame=announcement[:announcement.find('CERT:')+5]+b64(blob)+announcement[announcement.find(',CN,'):announcement.rfind('SIG:')]+'SIG:'+b64(station_key.sign(cb(message)))
   (p/('station.'+suffix)).write_text(frame)
+  if suffix=='issuer64':(p/'station.issuer64.fp').write_bytes(hashlib.sha256(cb(values)).digest())
  import copy
  alternate=copy.deepcopy(i);alternate['sn']=9999
  alternate_tbs=it.copy();alternate_tbs[3]=9999

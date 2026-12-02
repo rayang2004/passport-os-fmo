@@ -443,14 +443,14 @@ bool verified_aprs_certificate(const char *encoded,const std::string &call,const
     if(!unbase64(encoded,blob,sizeof(blob),&size))return false;
     Reader reader{blob,blob+size};char cert_call[13];
     if(reader.take(4)!=10||!reader.literal("FMO")||reader.take(0)!=4||!reader.literal("userCert"))return false;
-    const auto issuer=reader.take(0);if(issuer>UINT32_MAX||!reader.name(cert_call,sizeof(cert_call)))return false;
+    const auto issuer=reader.take(0);if(!reader.name(cert_call,sizeof(cert_call)))return false;
     const bool call_matches=(call==cert_call)||(std::strncmp(cert_call,"P-",2)==0&&call==(cert_call+2));
     if(!call_matches)return false;
     const auto uid=reader.take(0);if(uid>UINT32_MAX||!reader.bytes(pub,32))return false;
     const auto iat=reader.take(0),exp=reader.take(0);
     if(iat>UINT32_MAX||exp>UINT32_MAX||!reader.bytes(ca_sig,64)||!reader.ok||reader.p!=reader.end)return false;
     auto matches_issuer=[issuer](const char *json){
-        if(!json||strnlen(json,4097)>4096)return false;
+        if(!json||strnlen(json,4097)>4096||issuer>UINT32_MAX)return false;
         Json intermediate(cJSON_Parse(json),cJSON_Delete);uint32_t serial;
         return num(intermediate.get(),"sn",&serial)&&serial==issuer;
     };
@@ -458,7 +458,7 @@ bool verified_aprs_certificate(const char *encoded,const std::string &call,const
     if(!matches_issuer(intermediate)){
         if(!extra||!extra->root_json||!matches_issuer(extra->intermediate_json)){
             if(rejection)*rejection=StationRejection::UnknownIssuer;
-            if(unknown_issuer)*unknown_issuer=static_cast<uint32_t>(issuer);
+            if(unknown_issuer)*unknown_issuer=issuer<=UINT32_MAX?static_cast<uint32_t>(issuer):UINT32_MAX;
             return false;
         }
         intermediate=extra->intermediate_json;
@@ -720,6 +720,7 @@ bool interop_station_announcement(const char *line,size_t size,uint32_t now,Rela
  if(!call_matches||!callsign(cert_call))return false;
  const auto uid=reader.take(0);if(!uid||uid>UINT32_MAX||!reader.bytes(pub,32))return false;
  const auto iat=reader.take(0),exp=reader.take(0);
+ const size_t tbs_size=static_cast<size_t>(reader.p-blob);
  if(iat>UINT32_MAX||exp>UINT32_MAX||!reader.bytes(ca_sig,64)||!reader.ok||reader.p!=reader.end)return false;
  if(now<iat||now>=exp)return false;
  crypto_hash_sha256(hash,blob,blob_size);
@@ -732,13 +733,15 @@ bool interop_station_announcement(const char *line,size_t size,uint32_t now,Rela
    if(valid){until=std::min<uint64_t>(exp,(uint64_t(now/600+delta)+2)*600);break;}
   }
  }
- if(!valid)return false;
- Bytes cert_tbs;prefix(cert_tbs,9,"userCert");integer(cert_tbs,issuer);string(cert_tbs,cert_call);integer(cert_tbs,uid);binary(cert_tbs,pub,32);integer(cert_tbs,iat);integer(cert_tbs,exp);
+ if(!valid||tbs_size<2||tbs_size>=blob_size||blob[0]!=0x8au)return false;
+ // Hash the original 9-element TBS CBOR bytes directly (matching FMO Passport v0.6.20)
+ // so 64-bit issuerSn values are preserved without 32-bit re-encode truncation.
+ blob[0]=0x89u;
  Relay result{};std::strcpy(result.host,tokens[5].c_str());std::strcpy(result.callsign,cert_call);std::strcpy(result.name,tokens[4].c_str());result.uid=static_cast<uint32_t>(uid);result.port=static_cast<uint16_t>(port);
- crypto_hash_sha256(result.fingerprint,cert_tbs.data(),cert_tbs.size());
+ crypto_hash_sha256(result.fingerprint,blob,tbs_size);
  if(valid_until)*valid_until=until;
  if(status)*status={online,peak,km,until};
- if(issuer_out)*issuer_out=issuer<=UINT32_MAX?static_cast<uint32_t>(issuer):0u;
+ if(issuer_out)*issuer_out=issuer<=UINT32_MAX?static_cast<uint32_t>(issuer):UINT32_MAX;
  *relay=result;return true;
 }
 bool parse_appasp_listening(const char *line,size_t size,char relay_name[48],char relay_callsign[13]){
