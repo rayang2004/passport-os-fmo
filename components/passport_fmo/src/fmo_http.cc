@@ -722,6 +722,9 @@ esp_err_t fmo_http_settings(httpd_req_t *r){
         std::vector<uint8_t> bytes(12288);size_t n;
         if(!fmo::unbase64(cert,bytes.data(),bytes.size(),&n))return fail(r,"证书编码无效");
         if(!fmo::import_certificate(bytes.data(),n,&error))return fail(r,error.c_str());
+        fmo::clear_crl_cache();
+        fmo::Credential imported;
+        if(fmo::public_identity(nullptr,&imported,nullptr))fmo::revocation_bind(imported);
     }else if(!std::strcmp(action,"beep")){
         const auto *en=cJSON_GetObjectItemCaseSensitive(j.get(),"enabled"),*uc=cJSON_GetObjectItemCaseSensitive(j.get(),"use_custom");
         if(!cJSON_IsBool(en)||(uc&&!cJSON_IsBool(uc)))return fail(r,"结束信令音参数无效");
@@ -773,7 +776,25 @@ esp_err_t fmo_http_ca(httpd_req_t *r){
     if(pub.empty())return ca_fail(r,"请先初始化FMO身份");
     std::string url="https://fmo.simy.live/ca/";
     url+=apply?"apply":"status?pk="+pub;
-    if(!apply&&credential.uid)url+="&fp="+fmo::base64url(credential.fingerprint,32);
+    if(!apply){
+        char query[96]{},flag[8]{},call_param[16]{};
+        const bool has_q=httpd_req_get_url_query_str(r,query,sizeof(query))==ESP_OK;
+        const bool is_health=has_q&&httpd_query_key_value(query,"health",flag,sizeof(flag))==ESP_OK&&!std::strcmp(flag,"1");
+        if(is_health&&credential.uid)url+="&fp="+fmo::base64url(credential.fingerprint,32);
+        const char *call_src=nullptr;
+        if(has_q&&httpd_query_key_value(query,"call",call_param,sizeof(call_param))==ESP_OK&&call_param[0]){
+            const size_t len=std::strlen(call_param);
+            bool ok=len>=3&&len<=7;
+            for(size_t i=0;ok&&i<len;++i){
+                const char c=call_param[i];
+                if(c>='a'&&c<='z')call_param[i]=static_cast<char>(c-'a'+'A');
+                else if(!((c>='A'&&c<='Z')||(c>='0'&&c<='9')))ok=false;
+            }
+            if(ok)call_src=call_param;
+        }
+        if(!call_src&&credential.uid)call_src=fmo::bare_callsign(credential.callsign);
+        if(call_src&&call_src[0]){url+="&call=";url+=call_src;}
+    }
     esp_http_client_config_t config{};config.url=url.c_str();config.method=apply?HTTP_METHOD_POST:HTTP_METHOD_GET;config.crt_bundle_attach=esp_crt_bundle_attach;config.timeout_ms=apply?30000:12000;config.buffer_size=512;config.buffer_size_tx=apply?1024:512;config.disable_auto_redirect=true;
     auto client=esp_http_client_init(&config);if(!client)return ca_fail(r,"签发连接内存不足，请稍后再试");
     struct Close {esp_http_client_handle_t c;~Close(){esp_http_client_cleanup(c);}} close{client};
@@ -818,7 +839,15 @@ esp_err_t fmo_http_ca(httpd_req_t *r){
     ESP_LOGI("fmo_http","CA %s done: status=%d bytes=%u elapsed=%lldms",apply?"POST":"GET",code,(unsigned)response.size(),(long long)((esp_timer_get_time()-t_start)/1000));
 #endif
     // Only this TLS-verified status response can clear an entitlement.
-    if(code<200||code>=300)return ca_fail(r,"签发服务拒绝或暂不可用，请稍后查询申请状态");
+    if(code<200||code>=300){
+        if(!response.empty()){
+            Json err_json(cJSON_ParseWithLengthOpts(response.data(),response.size()+1,nullptr,true),cJSON_Delete);
+            const char *detail=field(err_json.get(),"message");
+            if(!detail||!detail[0])detail=field(err_json.get(),"error");
+            if(detail&&detail[0]&&std::strlen(detail)<=240)return ca_fail(r,detail);
+        }
+        return ca_fail(r,"签发服务拒绝或暂不可用，请稍后查询申请状态");
+    }
     if(!apply&&credential.uid)sync_direct_call_entitlement(credential,response.data(),response.size());
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");return httpd_resp_send(r,response.data(),response.size());
 }

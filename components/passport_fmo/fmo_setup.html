@@ -95,7 +95,7 @@ a{color:var(--green)}
 <p id="fmoCertHealth" class="status" role="status" aria-live="polite" hidden></p>
 <button id="fmoCheckCrl" class="secondary" type="button">检查证书吊销列表</button>
 <p id="fmoCrlStatus" class="status" role="status" aria-live="polite"></p>
-<label for="fmoCallsign">业余无线电呼号</label><input id="fmoCallsign" type="text" maxlength="12" autocomplete="off" spellcheck="false" placeholder="填写裸呼号（不含 P- 或后缀）">
+<label for="fmoCallsign">业余无线电呼号</label><input id="fmoCallsign" type="text" maxlength="7" autocomplete="off" spellcheck="false" placeholder="填写裸呼号（不含 P- 或后缀）">
 <label for="fmoPhone">手机号码</label><input id="fmoPhone" type="tel" maxlength="11" inputmode="numeric" autocomplete="tel" placeholder="11 位中国大陆手机号（1 开头）">
 <label for="fmoPhoto">证件合照</label><input id="fmoPhoto" type="file" accept="image/*">
 <p class="help">提交后会将呼号、手机号、公钥和压缩后的证件合照发送给 <a href="https://fmo.simy.live/ca" target="_blank" rel="noopener noreferrer">fmo.simy.live</a> 审核。手机号与照片均不保存在设备；只有你主动提交时才上传。</p>
@@ -857,6 +857,11 @@ $('fmoBackupCloudBook').onclick=()=>fmoOperation(async()=>{
   throw Error('云端已接收上传，但回读结果尚未确认。');
  say('fmoBookStatus',`云端已确认备份 ${snapshot.qso.length} 条抄收记录和 ${snapshot.style.length} 个友台印章样式。`);
 },'fmoBookStatus');
+const BARE_CALL_RE=/^(?=[A-Z0-9]{3,7}$)(?=.*[0-9])(?=(?:[^A-Z]*[A-Z]){2})(?:[A-Z]|[0-9](?=[A-Z0-9]*[0-9]))[A-Z0-9]*[A-Z]$/;
+function fmoBareCall(state){
+ const raw=(state?.callsign||$('fmoCallsign')?.value||'').trim().toUpperCase().replace(/^P[.-]/,'');
+ return BARE_CALL_RE.test(raw)?raw:'';
+}
 let fmoHealthIdentity='',fmoHealthRequest;
 async function refreshFmoCertificateHealth(state){
  const {pubkey:pk,certificate_fp:fp}=state;
@@ -869,7 +874,10 @@ async function refreshFmoCertificateHealth(state){
  warning.hidden=true;
  if(!key)return;
  const url=new URL('/ca/status','https://fmo.simy.live');
- url.search=new URLSearchParams({pk,fp});
+ const params=new URLSearchParams({pk,fp});
+ const call=fmoBareCall(state);
+ if(call)params.set('call',call);
+ url.search=params;
  const controller=new AbortController();
  fmoHealthRequest=controller;
  const timer=setTimeout(()=>controller.abort(),8000);
@@ -891,7 +899,11 @@ async function refreshFmoCertificateHealth(state){
    body+=decoder.decode();
   }finally{reader.cancel().catch(()=>{});}
   const status=JSON.parse(body);
-  if(controller.signal.aborted||(status?.revoked!==true&&status?.expired!==true))return;
+  if(controller.signal.aborted)return;
+  if((status?.ent||status?.entRevoked===true)&&staConnected){
+   api('/api/fmo/ca?health=1'+(call?'&call='+encodeURIComponent(call):'')).catch(()=>{});
+  }
+  if(status?.revoked!==true&&status?.expired!==true)return;
   const reason=status.revoked===true?'已吊销':'已过期';
   say('fmoCertHealth',`FMO 签发服务提示本机证书${reason}。可在下方重新申请。`,true);
   warning.hidden=false;
@@ -1219,24 +1231,27 @@ $('fmoCompatTx').onchange=()=>fmoOperation(async()=>{
  if($('fmoCompatTx'))$('fmoCompatTx').checked=state.compat_tx===true;
  say('fmoStatus',enabled?'兼容模式已开启：发射语音包头将发送裸呼号（去除 P- 前缀）。':'兼容模式已关闭：发射语音包头使用证书原呼号。');
 },'fmoStatus');
-function scheduleFmoPoll(){if(fmoPollTimer||fmoPollCount>=120)return;fmoPollTimer=setTimeout(async()=>{fmoPollTimer=null;if(fmoBusy||saveInProgress){scheduleFmoPoll();return}++fmoPollCount;await fmoOperation(fmoCheck)},5000)}
-async function fmoCaStatus(local){
- try{return await fmoOnlineRequest(()=>api('/api/fmo/ca'));}
+function scheduleFmoPoll(){if(fmoPollTimer||fmoPollCount>=180)return;fmoPollTimer=setTimeout(async()=>{fmoPollTimer=null;if(fmoBusy||saveInProgress){scheduleFmoPoll();return}++fmoPollCount;await fmoOperation(()=>fmoCheck())},5000)}
+async function fmoCaStatus(local,callOverride){
+ const call=callOverride||fmoBareCall(local);
+ const q=call?'?call='+encodeURIComponent(call):'';
+ try{return await fmoOnlineRequest(()=>api('/api/fmo/ca'+q));}
  catch(e){
   if(!lanMode||!local||!local.pubkey)throw e;
-  return await caDirectRequest('status?pk='+encodeURIComponent(local.pubkey),undefined,15000);
+  return await caDirectRequest('status?pk='+encodeURIComponent(local.pubkey)+(call?'&call='+encodeURIComponent(call):''),undefined,15000);
  }
 }
-async function fmoCheck(){
+async function fmoCheck(callOverride){
  const local=await fmoLocal();if(!local.pubkey){say('fmoStatus','请先创建本机身份。');return}
  if(local.clock_valid===false){say('fmoStatus','正在同步手机时间并校准设备时钟，随后查询证书状态…');await syncPhoneTime();}
- const state=await fmoCaStatus(local);
+ const state=await fmoCaStatus(local,callOverride);
+ if(state.state==='call_mismatch'){stopFmoPoll();say('fmoStatus',state.message||'云端记录与本机呼号不匹配，请核对呼号或重置本机身份后重试。',true);return}
  if(state.revoked||state.expired){stopFmoPoll();say('fmoStatus','服务端提示证书已撤销或过期，请按审核要求重新申请。',true);return}
  if(state.state==='ready'){
   if(!state.cert||typeof state.cert!=='string'||state.cert.length>16384)throw Error('签发数据格式不受支持，未更改现有身份。');
   const result=await api('/api/fmo',{action:'import',certificate:state.cert});if(!result.ready)throw Error(result.message||'证书未能生效。');
   stopFmoPoll();await fmoLocal();
-  if(!local.ready&&state.ent){try{await fmoOnlineRequest(()=>api('/api/fmo/ca'));}catch(_){}}
+  if((!local.ready&&state.ent)||state.entRevoked===true){try{await fmoOnlineRequest(()=>api('/api/fmo/ca?health=1'));}catch(_){}}
   say('fmoStatus','证书已校验并保存，可以返回设备打开 FMO。');
  }else if(state.state==='rejected'){stopFmoPoll();say('fmoStatus',state.message||'申请未通过，请更正信息后重试。',true)}
  else if(state.state==='pending'){say('fmoStatus','等待签发服务审核，本页每五秒查询一次。也可稍后重新打开查询。');scheduleFmoPoll()}
@@ -1283,13 +1298,14 @@ async function fmoPhotoData(file){
  }finally{clearTimeout(timer);if(url)URL.revokeObjectURL(url)}
 }
 $('fmoApply').onclick=()=>fmoOperation(async()=>{
- const callsign=$('fmoCallsign').value.trim().toUpperCase();if(!/^[A-Z0-9][A-Z0-9/\-]{1,11}$/.test(callsign))throw Error('请填写有效的本人呼号。');
+ const callsign=$('fmoCallsign').value.trim().toUpperCase();if(!BARE_CALL_RE.test(callsign))throw Error('请填写有效的 3-7 位裸呼号（不含 P- 前缀或 -SSID 后缀）。');
  const phone=$('fmoPhone').value.trim();if(!/^1\d{10}$/.test(phone))throw Error('请填写有效的 11 位手机号码（以 1 开头）。');
  const local=await fmoLocal();if(!local.pubkey)throw Error('请先创建本机身份。');
  if(local.clock_valid===false){say('fmoStatus','正在同步手机时间并校准设备时钟，随后检查已有申请…');await syncPhoneTime();}
- const existing=await fmoCaStatus(local);
+ const existing=await fmoCaStatus(local,callsign);
+ if(existing.state==='call_mismatch')throw Error(existing.message||'云端公钥已绑定其他呼号，请核对呼号或先重置本机身份。');
  if(existing.state==='pending'){say('fmoStatus','已有申请正在审核，不重复上传资料。');scheduleFmoPoll();return}
- if(existing.state==='ready'&&!existing.revoked&&!existing.expired){await fmoCheck();return}
+ if(existing.state==='ready'&&!existing.revoked&&!existing.expired){await fmoCheck(callsign);return}
  if(!['none','rejected','ready'].includes(existing.state))throw Error('无法确认现有申请状态，未上传资料。');
  const photo_b64=await fmoPhotoData($('fmoPhoto').files[0]);
  const payload={callsign,phone,pubkey:local.pubkey,photo_b64};
@@ -1307,7 +1323,7 @@ $('fmoApply').onclick=()=>fmoOperation(async()=>{
   result=await fmoOnlineRequest(()=>api('/api/fmo/ca',payload));
  }
  if(result.error||result.ok===false)throw Error(result.message||result.error||'申请被服务端拒绝。');
- $('fmoPhoto').value='';stopFmoPoll();say('fmoStatus','已提交，正在查询审核状态…');await fmoCheck();
+ $('fmoPhoto').value='';stopFmoPoll();say('fmoStatus','已提交，正在查询审核状态…');await fmoCheck(callsign);
 });
 $('fmoRefreshServers').onclick=()=>fmoOperation(async()=>{const state=await fmoLocal();say('fmoStatus',(state.servers||[]).length?`已读取 ${state.servers.length} 台有效服务器。`:'尚未缓存有效服务器。请取得证书后打开设备FMO，等待签名广播。')});
 $('fmoSelectServer').onclick=()=>fmoOperation(async()=>{const uid=Number($('fmoServerList').value);if(!Number.isInteger(uid)||uid<1||uid>4294967295)throw Error('请先选择有效服务器。');await api('/api/fmo',{action:'select_relay',uid});await fmoLocal();say('fmoStatus','服务器已选定，返回设备打开FMO即可连接。')});
@@ -1340,7 +1356,10 @@ async function initFmoPage(){
   }
   updateFmoWifiNotice();
   await syncPhoneTime();
-  await fmoLocal();
+  const local=await fmoLocal();
+  if(local&&local.pubkey&&!local.ready&&(lanMode||staConnected)){
+   void fmoOperation(()=>fmoCheck());
+  }
  }catch(e){
   say('fmoStatus',e.message||'无法连接设备，请确认手机与设备处于同一网络。',true);
  }
