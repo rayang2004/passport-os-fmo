@@ -698,6 +698,25 @@ esp_err_t fmo_http_settings(httpd_req_t *r){
     else if(!std::strcmp(action,"reset_identity")){
         if(!fmo::reset_identity(&error))return fail(r,error.c_str());
         fmo::clear_crl_cache();
+    }else if(!std::strcmp(action,"export_backup")){
+        const char *pass=field(j.get(),"passphrase");
+        std::string backup;
+        const bool ok=fmo::export_identity_backup(pass,&backup,&error);
+        sodium_memzero(body.data(),body.size());
+        if(!ok)return fail(r,error.c_str());
+        httpd_resp_set_type(r,"application/json");
+        httpd_resp_set_hdr(r,"Cache-Control","no-store");
+        return httpd_resp_send(r,backup.data(),backup.size());
+    }else if(!std::strcmp(action,"restore_backup")){
+        const char *pass=field(j.get(),"passphrase"),*backup=field(j.get(),"backup");
+        const auto *ow=cJSON_GetObjectItemCaseSensitive(j.get(),"overwrite");
+        const bool overwrite=cJSON_IsTrue(ow);
+        const bool ok=backup&&fmo::import_identity_backup(backup,std::strlen(backup),pass,overwrite,&error);
+        sodium_memzero(body.data(),body.size());
+        if(!ok)return fail(r,backup?error.c_str():"请选择有效的身份备份文件");
+        fmo::clear_crl_cache();
+        fmo::Credential imported;
+        if(fmo::public_identity(nullptr,&imported,nullptr))fmo::revocation_bind(imported);
     }
     else if(!std::strcmp(action,"import_legacy")){
         if(!fmo::import_legacy_identity(&error))return fail(r,error.c_str());

@@ -4,6 +4,11 @@
 #include "fmo_aprs.h"
 #include "esp_random.h"
 #include "nvs.h"
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
+#include <mbedtls/gcm.h>
 #include <sodium.h>
 #include <cJSON.h>
 #include <ctime>
@@ -65,6 +70,207 @@ bool reset_identity(std::string *error){
     if(e==ESP_OK)e=nvs_commit(h);
     nvs_close(h);
     return e==ESP_OK||failure(error,"重置身份未确认，请重试");
+}
+namespace {
+constexpr uint32_t kBackupKdfIterations=20000;
+void pbkdf2_hmac_sha256(const uint8_t *pass,size_t pass_len,const uint8_t *salt,size_t salt_len,
+                        uint32_t iterations,uint8_t out[32]){
+    // Single 32-byte block (INT_32_BE(1)) suffices for 256-bit AEAD key.
+    uint8_t u[crypto_auth_hmacsha256_BYTES]{},t[crypto_auth_hmacsha256_BYTES]{};
+    const uint8_t blk[4]={0,0,0,1};
+    crypto_auth_hmacsha256_state base{},st{};
+    crypto_auth_hmacsha256_init(&base,pass,pass_len);
+    st=base;
+    crypto_auth_hmacsha256_update(&st,salt,salt_len);
+    crypto_auth_hmacsha256_update(&st,blk,sizeof(blk));
+    crypto_auth_hmacsha256_final(&st,u);
+    std::memcpy(t,u,sizeof(t));
+    for(uint32_t i=1;i<iterations;++i){
+        st=base;
+        crypto_auth_hmacsha256_update(&st,u,sizeof(u));
+        crypto_auth_hmacsha256_final(&st,u);
+        for(size_t j=0;j<sizeof(t);++j)t[j]^=u[j];
+#ifdef ESP_PLATFORM
+        if((i&4095u)==0)vTaskDelay(1);
+#endif
+    }
+    std::memcpy(out,t,32);
+    sodium_memzero(u,sizeof(u));
+    sodium_memzero(t,sizeof(t));
+    sodium_memzero(&base,sizeof(base));
+    sodium_memzero(&st,sizeof(st));
+}
+}
+bool export_identity_backup(const char *passphrase,std::string *backup_json,std::string *error){
+    if(backup_json)backup_json->clear();
+    if(!passphrase||!backup_json)return failure(error,"备份参数无效");
+    const size_t pass_len=std::strlen(passphrase);
+    if(pass_len<8||pass_len>128)return failure(error,"备份口令长度需为 8 至 128 个字符");
+    uint8_t seed[32]{},pk[32]{},sk[64]{};
+    std::vector<uint8_t> cert_blob;
+    std::string callsign;
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        if(!read_seed(seed))return failure(error,"本机尚无 FMO 身份密钥，请先创建身份");
+        crypto_sign_seed_keypair(pk,sk,seed);
+        sodium_memzero(sk,sizeof(sk));
+        nvs_handle_t h;
+        if(nvs_open(kNamespace,NVS_READONLY,&h)==ESP_OK){
+            size_t cn=0;
+            if(nvs_get_blob(h,"cert",nullptr,&cn)==ESP_OK&&cn>0&&cn<=12288){
+                cert_blob.resize(cn);
+                if(nvs_get_blob(h,"cert",cert_blob.data(),&cn)!=ESP_OK)cert_blob.clear();
+            }
+            nvs_close(h);
+        }
+        Credential cred;
+        if(read_cert(pk,&cred,nullptr))callsign=cred.callsign;
+    }
+    const std::string pub_b64=base64url(pk,sizeof(pk));
+    std::vector<uint8_t> pt(34+cert_blob.size());
+    std::memcpy(pt.data(),seed,32);
+    sodium_memzero(seed,sizeof(seed));
+    const uint16_t cert_len=static_cast<uint16_t>(cert_blob.size());
+    pt[32]=static_cast<uint8_t>(cert_len&0xFFu);
+    pt[33]=static_cast<uint8_t>((cert_len>>8)&0xFFu);
+    if(cert_len)std::memcpy(pt.data()+34,cert_blob.data(),cert_len);
+    uint8_t salt[16]{},nonce[12]{},key[32]{};
+    esp_fill_random(salt,sizeof(salt));
+    esp_fill_random(nonce,sizeof(nonce));
+    pbkdf2_hmac_sha256(reinterpret_cast<const uint8_t *>(passphrase),pass_len,salt,sizeof(salt),kBackupKdfIterations,key);
+    const std::string aad="FMO-ID-BAK-V1|"+pub_b64+"|"+std::to_string(kBackupKdfIterations);
+    std::vector<uint8_t> ct(pt.size()+16);
+    mbedtls_gcm_context gcm;
+    mbedtls_gcm_init(&gcm);
+    int rc=mbedtls_gcm_setkey(&gcm,MBEDTLS_CIPHER_ID_AES,key,256);
+    if(rc==0){
+        rc=mbedtls_gcm_crypt_and_tag(&gcm,MBEDTLS_GCM_ENCRYPT,pt.size(),nonce,sizeof(nonce),
+                                     reinterpret_cast<const uint8_t *>(aad.data()),aad.size(),
+                                     pt.data(),ct.data(),16,ct.data()+pt.size());
+    }
+    mbedtls_gcm_free(&gcm);
+    sodium_memzero(key,sizeof(key));
+    sodium_memzero(pt.data(),pt.size());
+    if(rc!=0)return failure(error,"备份加密失败");
+    std::unique_ptr<cJSON,decltype(&cJSON_Delete)> j(cJSON_CreateObject(),cJSON_Delete);
+    if(!j||!cJSON_AddStringToObject(j.get(),"format","FMO-ID-BAK-V1")||
+       !cJSON_AddStringToObject(j.get(),"kdf","pbkdf2-sha256")||
+       !cJSON_AddNumberToObject(j.get(),"iter",kBackupKdfIterations)||
+       !cJSON_AddStringToObject(j.get(),"cipher","aes-256-gcm")||
+       !cJSON_AddStringToObject(j.get(),"salt",base64url(salt,sizeof(salt)).c_str())||
+       !cJSON_AddStringToObject(j.get(),"nonce",base64url(nonce,sizeof(nonce)).c_str())||
+       !cJSON_AddStringToObject(j.get(),"pubkey",pub_b64.c_str())||
+       !cJSON_AddStringToObject(j.get(),"callsign",callsign.c_str())||
+       !cJSON_AddStringToObject(j.get(),"data",base64url(ct.data(),ct.size()).c_str()))
+        return failure(error,"生成备份数据时内存不足");
+    std::unique_ptr<char,decltype(&cJSON_free)> printed(cJSON_PrintUnformatted(j.get()),cJSON_free);
+    if(!printed)return failure(error,"序列化备份数据失败");
+    *backup_json=printed.get();
+    return true;
+}
+bool import_identity_backup(const char *backup_json,size_t size,const char *passphrase,bool overwrite,std::string *error){
+    if(!backup_json||!size||size>20480||!passphrase)return failure(error,"备份数据或口令无效");
+    const size_t pass_len=std::strlen(passphrase);
+    if(pass_len<8||pass_len>128)return failure(error,"备份口令长度需为 8 至 128 个字符");
+    std::unique_ptr<cJSON,decltype(&cJSON_Delete)> j(cJSON_ParseWithLength(backup_json,size),cJSON_Delete);
+    if(!cJSON_IsObject(j.get()))return failure(error,"备份文件格式无效");
+    auto str=[&](const char *k)->const char *{
+        const auto *it=cJSON_GetObjectItemCaseSensitive(j.get(),k);
+        return cJSON_IsString(it)?it->valuestring:nullptr;
+    };
+    const char *fmt=str("format"),*kdf=str("kdf"),*cipher=str("cipher");
+    const char *salt_s=str("salt"),*nonce_s=str("nonce"),*pub_s=str("pubkey"),*data_s=str("data");
+    const auto *iter_v=cJSON_GetObjectItemCaseSensitive(j.get(),"iter");
+    if(!fmt||std::strcmp(fmt,"FMO-ID-BAK-V1")||!kdf||std::strcmp(kdf,"pbkdf2-sha256")||
+       !cipher||std::strcmp(cipher,"aes-256-gcm")||!cJSON_IsNumber(iter_v)||
+       iter_v->valuedouble<10000||iter_v->valuedouble>100000||
+       iter_v->valuedouble!=static_cast<uint32_t>(iter_v->valuedouble)||
+       !salt_s||!nonce_s||!pub_s||!data_s)return failure(error,"不支持的备份文件格式或参数");
+    const uint32_t iterations=static_cast<uint32_t>(iter_v->valuedouble);
+    uint8_t salt[16]{},nonce[12]{},expected_pk[32]{};
+    size_t n_salt=0,n_nonce=0,n_pk=0,n_ct=0;
+    if(!unbase64(salt_s,salt,sizeof(salt),&n_salt)||n_salt!=sizeof(salt)||
+       !unbase64(nonce_s,nonce,sizeof(nonce),&n_nonce)||n_nonce!=sizeof(nonce)||
+       !unbase64(pub_s,expected_pk,sizeof(expected_pk),&n_pk)||n_pk!=sizeof(expected_pk))
+        return failure(error,"备份文件头字段损坏");
+    const size_t max_ct=34+12288+16;
+    std::vector<uint8_t> ct(max_ct);
+    if(!unbase64(data_s,ct.data(),ct.size(),&n_ct)||n_ct<34+16)
+        return failure(error,"备份密文编码无效");
+    ct.resize(n_ct);
+    uint8_t key[32]{};
+    pbkdf2_hmac_sha256(reinterpret_cast<const uint8_t *>(passphrase),pass_len,salt,sizeof(salt),iterations,key);
+    const std::string aad=std::string("FMO-ID-BAK-V1|")+pub_s+"|"+std::to_string(iterations);
+    const size_t pt_len=n_ct-16;
+    std::vector<uint8_t> pt(pt_len);
+    mbedtls_gcm_context gcm;
+    mbedtls_gcm_init(&gcm);
+    int rc=mbedtls_gcm_setkey(&gcm,MBEDTLS_CIPHER_ID_AES,key,256);
+    if(rc==0){
+        rc=mbedtls_gcm_auth_decrypt(&gcm,pt_len,nonce,sizeof(nonce),
+                                    reinterpret_cast<const uint8_t *>(aad.data()),aad.size(),
+                                    ct.data()+pt_len,16,ct.data(),pt.data());
+    }
+    mbedtls_gcm_free(&gcm);
+    sodium_memzero(key,sizeof(key));
+    if(rc!=0||pt_len<34){
+        sodium_memzero(pt.data(),pt.size());
+        return failure(error,"口令错误或备份文件已损坏，未改动现有身份");
+    }
+    const uint16_t cert_len=static_cast<uint16_t>(pt[32]|(static_cast<uint16_t>(pt[33])<<8));
+    if(34u+cert_len!=pt_len||cert_len>12288){
+        sodium_memzero(pt.data(),pt.size());
+        return failure(error,"备份载荷长度异常，未改动现有身份");
+    }
+    uint8_t pk[32]{},sk[64]{};
+    crypto_sign_seed_keypair(pk,sk,pt.data());
+    sodium_memzero(sk,sizeof(sk));
+    if(sodium_memcmp(pk,expected_pk,sizeof(pk))!=0){
+        sodium_memzero(pt.data(),pt.size());
+        return failure(error,"备份私钥与公钥不匹配，未改动现有身份");
+    }
+    Credential verified;
+    bool has_cert=false;
+    if(cert_len>0){
+        if(!verify_bundle(pt.data()+34,cert_len,fmo_root_start,pk,time(nullptr),&verified,error)){
+            sodium_memzero(pt.data(),pt.size());
+            return false;
+        }
+        has_cert=true;
+    }
+    std::lock_guard<std::mutex> guard(mutex);
+    uint8_t existing_seed[32]{};
+    if(!overwrite&&read_seed(existing_seed)){
+        const bool same=sodium_memcmp(existing_seed,pt.data(),32)==0;
+        sodium_memzero(existing_seed,sizeof(existing_seed));
+        if(!same){
+            sodium_memzero(pt.data(),pt.size());
+            return failure(error,"本机已有其他身份，如需覆盖请确认覆盖恢复");
+        }
+    }
+    nvs_handle_t h;
+    auto e=nvs_open(kNamespace,NVS_READWRITE,&h);
+    if(e!=ESP_OK){sodium_memzero(pt.data(),pt.size());return failure(error,"身份存储不可用");}
+    e=nvs_set_blob(h,"seed",pt.data(),32);
+    sodium_memzero(pt.data(),pt.size());
+    if(e==ESP_OK){
+        if(has_cert){
+            const std::string normalized="["+verified.intermediate_json+","+verified.user_json+"]";
+            e=nvs_set_blob(h,"cert",normalized.data(),normalized.size());
+        }else{
+            const auto r=nvs_erase_key(h,"cert");
+            if(r!=ESP_OK&&r!=ESP_ERR_NVS_NOT_FOUND)e=r;
+        }
+    }
+    if(e==ESP_OK){
+        for(const char *k:{"ent_dm","crl_root","crl_user"}){
+            const auto r=nvs_erase_key(h,k);
+            if(r!=ESP_OK&&r!=ESP_ERR_NVS_NOT_FOUND){e=r;break;}
+        }
+    }
+    if(e==ESP_OK)e=nvs_commit(h);
+    nvs_close(h);
+    return e==ESP_OK||failure(error,"恢复身份保存未确认，请重试");
 }
 bool public_identity(std::string *pub,Credential *c,std::string *error,std::string *expired_fingerprint){
     std::lock_guard<std::mutex> guard(mutex);uint8_t seed[32],pk[32],sk[64];
