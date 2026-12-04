@@ -239,10 +239,35 @@ async function api(path,body,method){
  const opt={method:method||(body!==undefined?'POST':'GET'),headers:{}};
  if(body instanceof Blob||body instanceof Uint8Array){opt.body=body;opt.headers['Content-Type']='application/octet-stream'}
  else if(body!==undefined){opt.body=JSON.stringify(body);opt.headers['Content-Type']='application/json'}
- const r=await fetch(url,opt);
+ let r;
+ try{r=await fetch(url,opt);}
+ catch(_){throw Error('设备连接中断或请求超时，请确认手机仍连在当前网络后重试。');}
  const txt=await r.text();
  let data={};try{data=txt?JSON.parse(txt):{}}catch(e){}
  if(!r.ok){const e=new Error(data.message||errMsg(data.error)||('HTTP '+r.status));e.deviceCode=data.code||data.error||'';throw e}
+ return data;
+}
+async function caDirectRequest(path,body,timeoutMs=45000){
+ const ctrl=typeof AbortController==='function'?new AbortController():null;
+ const timer=ctrl?setTimeout(()=>ctrl.abort(),timeoutMs):null;
+ const opt={method:body!==undefined?'POST':'GET',cache:'no-store',headers:{}};
+ if(ctrl)opt.signal=ctrl.signal;
+ if(body!==undefined){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body);}
+ let r;
+ try{r=await fetch('https://fmo.simy.live/ca/'+path,opt);}
+ catch(err){
+  const e=new Error(err&&err.name==='AbortError'?'直连签发服务超时':'直连签发服务网络不可达');
+  e.caFallback=true;
+  throw e;
+ }finally{if(timer)clearTimeout(timer);}
+ const txt=await r.text();
+ let data={};try{data=txt?JSON.parse(txt):{}}catch(_){}
+ if(!r.ok){
+  const msg=data.message||data.error||'';
+  const e=new Error(msg||`签发服务返回 HTTP ${r.status}`);
+  if(r.status>=500)e.caFallback=true;
+  throw e;
+ }
  return data;
 }
 let fmoBusy=false,fmoPollTimer=null,fmoPollCount=0;
@@ -1193,16 +1218,23 @@ $('fmoCompatTx').onchange=()=>fmoOperation(async()=>{
  say('fmoStatus',enabled?'兼容模式已开启：发射语音包头将发送裸呼号（去除 P- 前缀）。':'兼容模式已关闭：发射语音包头使用证书原呼号。');
 },'fmoStatus');
 function scheduleFmoPoll(){if(fmoPollTimer||fmoPollCount>=120)return;fmoPollTimer=setTimeout(async()=>{fmoPollTimer=null;if(fmoBusy||saveInProgress){scheduleFmoPoll();return}++fmoPollCount;await fmoOperation(fmoCheck)},5000)}
+async function fmoCaStatus(local){
+ try{return await fmoOnlineRequest(()=>api('/api/fmo/ca'));}
+ catch(e){
+  if(!lanMode||!local||!local.pubkey)throw e;
+  return await caDirectRequest('status?pk='+encodeURIComponent(local.pubkey),undefined,15000);
+ }
+}
 async function fmoCheck(){
  const local=await fmoLocal();if(!local.pubkey){say('fmoStatus','请先创建本机身份。');return}
  if(local.clock_valid===false){say('fmoStatus','正在同步手机时间并校准设备时钟，随后查询证书状态…');await syncPhoneTime();}
- const state=await fmoOnlineRequest(()=>api('/api/fmo/ca'));
+ const state=await fmoCaStatus(local);
  if(state.revoked||state.expired){stopFmoPoll();say('fmoStatus','服务端提示证书已撤销或过期，请按审核要求重新申请。',true);return}
  if(state.state==='ready'){
   if(!state.cert||typeof state.cert!=='string'||state.cert.length>16384)throw Error('签发数据格式不受支持，未更改现有身份。');
   const result=await api('/api/fmo',{action:'import',certificate:state.cert});if(!result.ready)throw Error(result.message||'证书未能生效。');
   stopFmoPoll();await fmoLocal();
-  if(!local.ready&&state.ent)await fmoOnlineRequest(()=>api('/api/fmo/ca'));
+  if(!local.ready&&state.ent){try{await fmoOnlineRequest(()=>api('/api/fmo/ca'));}catch(_){}}
   say('fmoStatus','证书已校验并保存，可以返回设备打开 FMO。');
  }else if(state.state==='rejected'){stopFmoPoll();say('fmoStatus',state.message||'申请未通过，请更正信息后重试。',true)}
  else if(state.state==='pending'){say('fmoStatus','等待签发服务审核，本页每五秒查询一次。也可稍后重新打开查询。');scheduleFmoPoll()}
@@ -1243,12 +1275,25 @@ $('fmoApply').onclick=()=>fmoOperation(async()=>{
  const callsign=$('fmoCallsign').value.trim().toUpperCase();if(!/^[A-Z0-9][A-Z0-9/\-]{1,11}$/.test(callsign))throw Error('请填写有效的本人呼号。');
  const local=await fmoLocal();if(!local.pubkey)throw Error('请先创建本机身份。');
  if(local.clock_valid===false){say('fmoStatus','正在同步手机时间并校准设备时钟，随后检查已有申请…');await syncPhoneTime();}
- const existing=await fmoOnlineRequest(()=>api('/api/fmo/ca'));
+ const existing=await fmoCaStatus(local);
  if(existing.state==='pending'){say('fmoStatus','已有申请正在审核，不重复上传资料。');scheduleFmoPoll();return}
  if(existing.state==='ready'&&!existing.revoked&&!existing.expired){await fmoCheck();return}
  if(!['none','rejected','ready'].includes(existing.state))throw Error('无法确认现有申请状态，未上传资料。');
- const photo_b64=await fmoPhotoData($('fmoPhoto').files[0]);say('fmoStatus','正在提交给签发服务…');
- const result=await fmoOnlineRequest(()=>api('/api/fmo/ca',{callsign,pubkey:local.pubkey,photo_b64}));
+ const photo_b64=await fmoPhotoData($('fmoPhoto').files[0]);
+ const payload={callsign,pubkey:local.pubkey,photo_b64};
+ let result;
+ if(lanMode){
+  say('fmoStatus','正在由手机直连签发服务提交…');
+  try{result=await caDirectRequest('apply',payload,45000);}
+  catch(e){
+   if(!e||!e.caFallback)throw e;
+   say('fmoStatus','手机直连签发服务失败，改由设备中转提交…');
+   result=await fmoOnlineRequest(()=>api('/api/fmo/ca',payload));
+  }
+ }else{
+  say('fmoStatus','正在经设备提交给签发服务…');
+  result=await fmoOnlineRequest(()=>api('/api/fmo/ca',payload));
+ }
  if(result.error||result.ok===false)throw Error(result.message||result.error||'申请被服务端拒绝。');
  $('fmoPhoto').value='';stopFmoPoll();say('fmoStatus','已提交，正在查询审核状态…');await fmoCheck();
 });

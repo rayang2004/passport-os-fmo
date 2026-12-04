@@ -351,15 +351,18 @@ esp_err_t refresh_crls(httpd_req_t *r){
     return send(r,report.get());
 }
 const char *forward_photo(httpd_req_t *r,esp_http_client_handle_t client,int64_t deadline){
-    char chunk[512];size_t sent=0;
+    char chunk[1024];size_t sent=0;
     while(sent<static_cast<size_t>(r->content_len)){
         if(esp_timer_get_time()>deadline)return "申请上传超时，请重试";
         const int count=httpd_req_recv(r,chunk,std::min(sizeof(chunk),static_cast<size_t>(r->content_len)-sent));
+#ifdef ESP_PLATFORM
+        if(count==HTTPD_SOCK_ERR_TIMEOUT)continue;
+#endif
         if(count<=0)return "申请上传中断";
         int written=0;
         while(written<count){
             // A slow upstream may consume only a few bytes per write. Check
-            // every partial write, rather than once per 512-byte phone chunk.
+            // every partial write, rather than once per chunk.
             if(esp_timer_get_time()>deadline)return "申请上传超时，请重试";
             const int n=esp_http_client_write(client,chunk+written,count-written);
             if(n<=0)return "签发服务连接中断";
@@ -767,22 +770,53 @@ esp_err_t fmo_http_ca(httpd_req_t *r){
     std::string url="https://fmo.simy.live/ca/";
     url+=apply?"apply":"status?pk="+pub;
     if(!apply&&credential.uid)url+="&fp="+fmo::base64url(credential.fingerprint,32);
-    esp_http_client_config_t config{};config.url=url.c_str();config.method=apply?HTTP_METHOD_POST:HTTP_METHOD_GET;config.crt_bundle_attach=esp_crt_bundle_attach;config.timeout_ms=12000;config.buffer_size=512;config.buffer_size_tx=512;config.disable_auto_redirect=true;
+    esp_http_client_config_t config{};config.url=url.c_str();config.method=apply?HTTP_METHOD_POST:HTTP_METHOD_GET;config.crt_bundle_attach=esp_crt_bundle_attach;config.timeout_ms=apply?30000:12000;config.buffer_size=512;config.buffer_size_tx=apply?1024:512;config.disable_auto_redirect=true;
     auto client=esp_http_client_init(&config);if(!client)return ca_fail(r,"签发连接内存不足，请稍后再试");
     struct Close {esp_http_client_handle_t c;~Close(){esp_http_client_cleanup(c);}} close{client};
     esp_http_client_set_header(client,"Content-Type","application/json");
-    if(esp_http_client_open(client,apply?r->content_len:0)!=ESP_OK)return ca_fail(r,"无法连接签发服务，请检查网络和设备时间");
-    if(apply)if(const char *upload_error=forward_photo(r,client,deadline))return ca_fail(r,upload_error);
+#ifdef ESP_PLATFORM
+    const int64_t t_start=esp_timer_get_time();
+    ESP_LOGI("fmo_http","CA %s start len=%d free=%u largest=%u",apply?"POST":"GET",(int)r->content_len,(unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+#endif
+    const esp_err_t open_err=esp_http_client_open(client,apply?r->content_len:0);
+    if(open_err!=ESP_OK){
+#ifdef ESP_PLATFORM
+        ESP_LOGW("fmo_http","CA %s open failed: err=0x%x elapsed=%lldms",apply?"POST":"GET",(unsigned)open_err,(long long)((esp_timer_get_time()-t_start)/1000));
+#endif
+        return ca_fail(r,"无法连接签发服务，请检查网络和设备时间");
+    }
+    if(apply)if(const char *upload_error=forward_photo(r,client,deadline)){
+#ifdef ESP_PLATFORM
+        ESP_LOGW("fmo_http","CA POST forward failed: %s elapsed=%lldms",upload_error,(long long)((esp_timer_get_time()-t_start)/1000));
+#endif
+        return ca_fail(r,upload_error);
+    }
     if(esp_timer_get_time()>deadline)return ca_fail(r,"签发请求超时，请重试");
-    if(esp_http_client_fetch_headers(client)<0)return ca_fail(r,"签发服务没有返回有效响应");
-    std::vector<char> response(17000,0);size_t used=0;
-    for(;;){if(esp_timer_get_time()>deadline)return ca_fail(r,"签发服务响应超时");int n=esp_http_client_read(client,response.data()+used,response.size()-1-used);if(n<0)return ca_fail(r,"签发服务响应中断");if(!n)break;used+=n;if(used==response.size()-1)return ca_fail(r,"证书服务响应过大，未导入");}
+    if(esp_http_client_fetch_headers(client)<0){
+#ifdef ESP_PLATFORM
+        ESP_LOGW("fmo_http","CA %s fetch_headers failed elapsed=%lldms",apply?"POST":"GET",(long long)((esp_timer_get_time()-t_start)/1000));
+#endif
+        return ca_fail(r,"签发服务没有返回有效响应");
+    }
+    std::string response;response.reserve(apply?1024:4096);
+    char rbuf[512];
+    for(;;){
+        if(esp_timer_get_time()>deadline)return ca_fail(r,"签发服务响应超时");
+        int n=esp_http_client_read(client,rbuf,std::min<size_t>(sizeof(rbuf),16999-response.size()));
+        if(n<0)return ca_fail(r,"签发服务响应中断");
+        if(!n)break;
+        response.append(rbuf,static_cast<size_t>(n));
+        if(response.size()>=16999)return ca_fail(r,"证书服务响应过大，未导入");
+    }
     if(!esp_http_client_is_complete_data_received(client))return ca_fail(r,"签发服务响应不完整");
     const int code=esp_http_client_get_status_code(client);
+#ifdef ESP_PLATFORM
+    ESP_LOGI("fmo_http","CA %s done: status=%d bytes=%u elapsed=%lldms",apply?"POST":"GET",code,(unsigned)response.size(),(long long)((esp_timer_get_time()-t_start)/1000));
+#endif
     // Only this TLS-verified status response can clear an entitlement.
     if(code<200||code>=300)return ca_fail(r,"签发服务拒绝或暂不可用，请稍后查询申请状态");
-    if(!apply&&credential.uid)sync_direct_call_entitlement(credential,response.data(),used);
-    httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");return httpd_resp_send(r,response.data(),used);
+    if(!apply&&credential.uid)sync_direct_call_entitlement(credential,response.data(),response.size());
+    httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");return httpd_resp_send(r,response.data(),response.size());
 }
 esp_err_t cloud_stamp_request(httpd_req_t *r){
     Busy scope;

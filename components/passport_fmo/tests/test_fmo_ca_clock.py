@@ -55,7 +55,7 @@ using esp_http_client_handle_t=Client*;
 void esp_crt_bundle_attach(){}
 struct esp_http_client_config_t {const char *url=nullptr;int method=0;void (*crt_bundle_attach)()=nullptr;int timeout_ms=0,buffer_size=0,buffer_size_tx=0;bool disable_auto_redirect=false;};
 int fail(httpd_req_t*,const char *text,const char * =nullptr){failure=text;return ESP_OK;}
-Client *esp_http_client_init(const esp_http_client_config_t *c){assert(wall>1700000000&&c->crt_bundle_attach==esp_crt_bundle_attach&&c->disable_auto_redirect&&c->timeout_ms==12000);request_url=c->url;return &client;}
+Client *esp_http_client_init(const esp_http_client_config_t *c){assert(wall>1700000000&&c->crt_bundle_attach==esp_crt_bundle_attach&&c->disable_auto_redirect&&c->timeout_ms==(c->method==HTTP_METHOD_POST?30000:12000));request_url=c->url;return &client;}
 int esp_http_client_cleanup(Client*){++closes;return 0;}
 int esp_http_client_set_header(Client*,const char *key,const char *value){assert(!strcmp(key,"Content-Type")&&!strcmp(value,"application/json"));return 0;}
 int esp_http_client_open(Client*,int){assert(wall>1700000000);++opens;return fail_open?-1:0;}
@@ -103,7 +103,7 @@ int main(){
  assert(fmo_http_ca(&get)==0&&entitlement_writes==1&&entitlement_seen=="clear");
  reset();client.response=R"({"entRevoked":"true"})";
  assert(fmo_http_ca(&get)==0&&entitlement_writes==0);
- httpd_req_t post;post.method=HTTP_POST;post.body.assign(1301,'p');post.content_len=post.body.size();
+ httpd_req_t post;post.method=HTTP_POST;post.body.assign(2501,'p');post.content_len=post.body.size();
  reset();max_write=7;assert(fmo_http_ca(&post)==0&&!busy&&client.sent==post.body&&recv_calls==3&&writes>3&&fetches==1&&closes==1);
  reset();post.at=0;max_write=1;write_delay=12000000;assert(fmo_http_ca(&post)==-1&&!busy&&writes==6&&mono<90000000&&fetches==0&&closes==1&&failure.find("超时")!=std::string::npos); // Old once-per-chunk deadline stalls >100 minutes.
  reset();post.at=0;fail_recv=true;assert(fmo_http_ca(&post)==-1&&!busy&&!writes&&closes==1);
@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix='fmo-ca-clock-') as d:
  subprocess.run([str(p/'test')],cwd=root,check=True)
 
 # Exercise the actual bounded CRL transport independently of CA/photo mocks.
-download_prelude=prelude.replace('c->timeout_ms==12000','c->timeout_ms==5000')
+download_prelude=prelude.replace('c->timeout_ms==(c->method==HTTP_METHOD_POST?30000:12000)','c->timeout_ms==5000')
 download_prelude=download_prelude.replace('bool fail_recv=false', 'int response_code=200,declared=-2,read_limit=512;bool complete=true,bad_read=false,fail_init=false;int64_t read_pause=0;\nbool fail_recv=false')
 download_prelude=download_prelude.replace('request_url=c->url;return &client;', 'request_url=c->url;return fail_init?nullptr:&client;')
 download_prelude=download_prelude.replace('return client.response.size();','return declared>=-1?declared:int(client.response.size());')
