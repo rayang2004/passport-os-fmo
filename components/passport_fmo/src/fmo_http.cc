@@ -695,6 +695,10 @@ esp_err_t fmo_http_settings(httpd_req_t *r){
         if(!fmo::broadcast_config_valid(c))return fail(r,"请检查4/6/8位网格、100至1300MHz频率及无逗号的设备/天线信息");
         if(!fmo::save_broadcast_config(c))return fail(r,"APRS设置保存失败，原设置未确认更改");
     }else if(!std::strcmp(action,"init")){if(!fmo::create_identity(&error))return fail(r,error.c_str());}
+    else if(!std::strcmp(action,"reset_identity")){
+        if(!fmo::reset_identity(&error))return fail(r,error.c_str());
+        fmo::clear_crl_cache();
+    }
     else if(!std::strcmp(action,"import_legacy")){
         if(!fmo::import_legacy_identity(&error))return fail(r,error.c_str());
     }else if(!std::strcmp(action,"stamp")){
@@ -1595,5 +1599,31 @@ void fmo_http_stop_lan() {
 
 bool fmo_http_lan_active() {
     return s_lan_server != nullptr;
+}
+
+bool fmo_http_refresh_guest_secret() {
+    static int64_t s_next_try_us = 0;
+    const int64_t now = esp_timer_get_time();
+    if (now < s_next_try_us) return false;
+    if (!WifiManager::GetInstance().HasStationIp()) return false;
+    if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < 40960) return false;
+    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[4096]);
+    if (!buf) return false;
+    size_t used = 0;
+    const char *err = download_fmo_resource("https://fmo.simy.live/fw/notice.txt", buf.get(), 4096, &used);
+    if (!err && used > 0) {
+        char secret[65]{};
+        if (fmo::parse_notice_jwt_secret(reinterpret_cast<const char *>(buf.get()), used, secret) &&
+            fmo::set_guest_jwt_secret(secret)) {
+            s_next_try_us = now + 600'000'000LL;
+            ESP_LOGI("fmo_http", "Guest JWT secret refreshed from notice.txt (%u B)", static_cast<unsigned>(used));
+            return true;
+        }
+        ESP_LOGW("fmo_http", "notice.txt had no valid #JWT secret (%u B)", static_cast<unsigned>(used));
+    } else {
+        ESP_LOGW("fmo_http", "Guest JWT secret refresh skipped: %s", err ? err : "empty");
+    }
+    s_next_try_us = now + 60'000'000LL;
+    return false;
 }
 #endif

@@ -13,6 +13,7 @@ bool set_cloud_backup_enabled(bool enabled);
 bool link_qso_enabled();
 bool set_link_qso_enabled(bool enabled);
 bool create_identity(std::string *error);
+bool reset_identity(std::string *error);
 bool import_certificate(const uint8_t *data, size_t size, std::string *error);
 bool load_identity(Credential *credential, uint8_t secret[64], std::string *error);
 // Strictly read-only inspection and one-way import from an existing FMO Passport fmo_cred namespace.

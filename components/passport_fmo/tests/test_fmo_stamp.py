@@ -465,7 +465,16 @@ int main(int argc, char **argv) {
     assert(!fmo::load_direct_call_entitlement(loaded_cred,1800000000));
     assert(fmo::store_direct_call_entitlement(loaded_cred,nullptr,1800000000));
     assert(!g_nvs["fmo_os"].count("ent_dm")&&g_nvs["fmo_os"].count("cert"));
-    puts("FMOE storage: bad token preserves grant, valid replacement drops feature, revocation leaves certificate intact PASS");
+    // Verify reset_identity clears only identity/CRL keys and preserves stamp/favorites/legacy fmo_cred.
+    g_nvs["fmo_os"]["crl_root"]={1,2,3};
+    g_nvs["fmo_os"]["crl_user"]={4,5,6};
+    g_nvs["fmo_os"]["ent_dm"]={7,8,9};
+    g_nvs["fmo_os"]["stamp_v1"]={10,11,12};
+    assert(fmo::reset_identity(&err));
+    assert(!g_nvs["fmo_os"].count("seed")&&!g_nvs["fmo_os"].count("cert")&&!g_nvs["fmo_os"].count("ent_dm")&&!g_nvs["fmo_os"].count("crl_root")&&!g_nvs["fmo_os"].count("crl_user"));
+    assert(g_nvs["fmo_os"].count("stamp_v1")&&g_nvs["fmo_cred"].count("user"));
+    assert(fmo::create_identity(&err)&&g_nvs["fmo_os"].count("seed"));
+    puts("FMOE storage + reset_identity: selective identity/CRL wipe preserves user data and allows fresh key creation PASS");
     sodium_memzero(sk, sizeof(sk));
     puts("FMO stamp dual-bank/raster/peers, favorites, read-only fmo_cred import, P- APRS and APPASP station: PASS");
     return 0;

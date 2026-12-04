@@ -8,9 +8,30 @@
 #include <mutex>
 namespace fmo {
 enum class MqttConnection { Connecting, Online, AuthenticationRejected, BrokerRejected, TransportFailed, Disconnected, LocalSetupFailed };
-enum class MqttKind { None, Voice, NodeConnections, MuteList, DirectMessage, LinkQso };
+enum class MqttKind { None, Voice, NodeConnections, ServerInfo, MuteList, DirectMessage, LinkQso };
 inline constexpr char kMuteTopic[]="FMO/REGU/MUTELIST";
+inline constexpr char kServerInfoTopic[]="FMO/SERVER_INFO";
 inline constexpr size_t kMuteCsvMax=32*13-1;
+inline bool is_srv_uid_suffix(const char *s,size_t n){
+    if(!s||n<6||n>15||std::memcmp(s,"/SRV/",5))return false;
+    for(size_t i=5;i<n;++i)if(s[i]<'0'||s[i]>'9')return false;
+    return true;
+}
+inline bool is_srv_mute_topic(const char *topic){
+    if(!topic)return false;
+    constexpr size_t mp=sizeof(kMuteTopic)-1;
+    const size_t n=std::strlen(topic);
+    return n>mp&&!std::memcmp(topic,kMuteTopic,mp)&&is_srv_uid_suffix(topic+mp,n-mp);
+}
+inline bool parse_server_info(const uint8_t *data,size_t n,uint32_t *online,uint32_t *peak=nullptr){
+    if(!data||!online||n<6||n>64)return false;
+    const uint32_t on=uint32_t(data[0])|(uint32_t(data[1])<<8);
+    const uint32_t pk=uint32_t(data[4])|(uint32_t(data[5])<<8);
+    if(on>1024u||pk>1024u)return false;
+    *online=on;
+    if(peak)*peak=pk;
+    return true;
+}
 // One MQTT PUBLISH is fragmented serially by esp-mqtt. Topics on the first
 // fragment are authoritative; a new first fragment always abandons old data.
 struct MqttInbox {
@@ -27,6 +48,9 @@ struct MqttInbox {
         constexpr size_t mp=sizeof(kMuteTopic)-1;
         if(n>=mp&&!std::memcmp(topic,kMuteTopic,mp)&&(n==mp||(n>mp+1&&topic[mp]=='/')))
             return MqttKind::MuteList;
+        constexpr size_t sp=sizeof(kServerInfoTopic)-1;
+        if(n>=sp&&!std::memcmp(topic,kServerInfoTopic,sp)&&(n==sp||is_srv_uid_suffix(topic+sp,n-sp)))
+            return MqttKind::ServerInfo;
         constexpr char prefix[]="$SYS/brokers/",suffix[]="/stats/connections/count";
         constexpr size_t a=sizeof(prefix)-1,b=sizeof(suffix)-1;
         if(n<=a+b||std::memcmp(topic,prefix,a)||std::memcmp(topic+n-b,suffix,b))return MqttKind::None;
@@ -40,7 +64,7 @@ struct MqttInbox {
             if(!name||!name_size||static_cast<size_t>(name_size)>=sizeof(topic)||static_cast<size_t>(total)>capacity)return MqttKind::None;
             kind=route(name,name_size,direct_uid,qso_uid);
             if(kind==MqttKind::LinkQso&&(retained||static_cast<size_t>(total)!=kLinkQsoBytes)){reset();return MqttKind::None;}
-            if(kind==MqttKind::None||(total==0&&kind!=MqttKind::MuteList)||(kind==MqttKind::NodeConnections&&total>10)||(kind==MqttKind::MuteList&&static_cast<size_t>(total)>kMuteCsvMax)||(kind==MqttKind::DirectMessage&&(retained||(!direct_media&&total>31)))){reset();return MqttKind::None;}
+            if(kind==MqttKind::None||(total==0&&kind!=MqttKind::MuteList)||(kind==MqttKind::NodeConnections&&total>10)||(kind==MqttKind::ServerInfo&&(total<6||total>64))||(kind==MqttKind::MuteList&&static_cast<size_t>(total)>kMuteCsvMax)||(kind==MqttKind::DirectMessage&&(retained||(!direct_media&&total>31)))){reset();return MqttKind::None;}
             std::memcpy(topic,name,name_size);topic[name_size]=0;size=total;
         }else if(name_size&&(static_cast<size_t>(name_size)!=std::strlen(topic)||!name||std::memcmp(name,topic,name_size))){reset();return MqttKind::None;}
         if(kind==MqttKind::None||size!=static_cast<size_t>(total)||at!=static_cast<size_t>(offset)||static_cast<size_t>(bytes)>size-at){reset();return MqttKind::None;}
@@ -162,7 +186,7 @@ struct MuteList {
         return true;
     }
     bool apply_topic(const char *topic,const uint8_t *payload,size_t payload_len){
-        if(topic&&!std::strcmp(topic,kMuteTopic))return apply_csv(payload,payload_len);
+        if(topic&&(!std::strcmp(topic,kMuteTopic)||is_srv_mute_topic(topic)))return apply_csv(payload,payload_len);
         constexpr char prefix[]="FMO/REGU/MUTELIST/";
         constexpr size_t p=sizeof(prefix)-1;
         if(!topic||std::strncmp(topic,prefix,p)!=0)return false;

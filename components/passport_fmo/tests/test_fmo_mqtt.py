@@ -37,7 +37,7 @@ using esp_mqtt_event_handle_t=Event *;
 enum {MQTT_EVENT_CONNECTED=1,MQTT_EVENT_DISCONNECTED,MQTT_EVENT_ERROR,MQTT_EVENT_DATA,MQTT_EVENT_SUBSCRIBED};
 std::atomic<bool> connected{false},stop_requested{false},talk_requested{false},main_needs_refresh{false};
 std::atomic<fmo::MqttConnection> mqtt_connection{fmo::MqttConnection::Connecting};
-std::atomic<uint32_t> dm_local_uid{0},dm_peer_uid{0},dm_entitled_until{0};std::atomic<bool> dm_hangup{false},dm_remote_bye{false},dm_initiated{false};constexpr int kDmSubscriptionReady=-1,kDmSubscriptionDenied=-2;std::atomic<int> dm_subscription{0};fmo::DmInvitation dm_invitation;
+std::atomic<uint32_t> dm_local_uid{0},dm_peer_uid{0},dm_entitled_until{0},mqtt_relay_uid{0};std::atomic<bool> dm_hangup{false},dm_remote_bye{false},dm_initiated{false};constexpr int kDmSubscriptionReady=-1,kDmSubscriptionDenied=-2;std::atomic<int> dm_subscription{0};fmo::DmInvitation dm_invitation;
 fmo::MqttInbox mqtt_inbox;fmo::NodeConnections mqtt_connections;auto mqtt_mutelist=std::make_unique<fmo::MuteList>();
 std::unique_ptr<fmo::LinkQsoInbox> link_qso;
 std::mutex mute_mqtt_lifetime;unsigned mute_relay_session=1;
@@ -96,7 +96,11 @@ int main(){
  event(nullptr,nullptr,MQTT_EVENT_DISCONNECTED,&e);assert(mqtt_connection==State::AuthenticationRejected);
  error.connect_return_code=3;event(nullptr,nullptr,MQTT_EVENT_ERROR,&e);assert(mqtt_connection==State::BrokerRejected);
  e.error_handle=nullptr;event(nullptr,nullptr,MQTT_EVENT_ERROR,&e);assert(mqtt_connection==State::TransportFailed);
- event(nullptr,nullptr,MQTT_EVENT_CONNECTED,&e);assert(mqtt_connection==State::Online);assert(connected&&subscriptions.size()==3&&subscriptions[0]=="FMO/RAW"&&subscriptions[1]=="FMO/REGU/MUTELIST/#"&&subscriptions[2]=="$SYS/brokers/+/stats/connections/count");
+ event(nullptr,nullptr,MQTT_EVENT_CONNECTED,&e);assert(mqtt_connection==State::Online);assert(connected&&subscriptions.size()==4&&subscriptions[0]=="FMO/RAW"&&subscriptions[1]=="FMO/REGU/MUTELIST/#"&&subscriptions[2]=="$SYS/brokers/+/stats/connections/count"&&subscriptions[3]=="FMO/SERVER_INFO");
+ // Match FMO Passport v0.6.24: stale/transient connect-refused while link is up must be ignored.
+ error.connect_return_code=5;e.error_handle=&error;
+ event(nullptr,nullptr,MQTT_EVENT_ERROR,&e);assert(connected&&mqtt_connection==State::Online);
+ e.error_handle=nullptr;
  auto feed=[&](const char *topic,const char *data,int n,int offset,int total){e.topic=topic;e.topic_len=topic?strlen(topic):0;e.data=data;e.data_len=n;e.current_data_offset=offset;e.total_data_len=total;event(nullptr,nullptr,MQTT_EVENT_DATA,&e);};
  uint32_t count=777;assert(!mqtt_connections.read(mono,&count));
  const unsigned wakes_before=worker_wakes;
@@ -189,12 +193,26 @@ int main(){
  assert(!fmo::dm_topic_matches("FMO/DM/123/RAW",123));
  assert(!fmo::dm_topic_matches("FMO/DM/0123",123));
  assert(fmo::MqttInbox::route("FMO/DM/123",10)==fmo::MqttKind::None);
- identity.uid=123;mock_qso_enabled=true;
- assert(start_mqtt(identity,secret,relay,&uri,&password)&&dm_local_uid==123);
+ identity.uid=123;relay.uid=456;mock_qso_enabled=true;
+ assert(start_mqtt(identity,secret,relay,&uri,&password)&&dm_local_uid==123&&mqtt_relay_uid==456);
  const auto previous_subs=subscriptions.size();
  event(nullptr,nullptr,MQTT_EVENT_CONNECTED,&e);
- // Like FMO Passport v0.6.19, always subscribe FMO/DM/<uid> even without entitlement so incoming DMs work.
- assert(subscriptions.size()==previous_subs+5&&subscriptions[previous_subs+1]=="FMO/DM/123"&&subscriptions.back()=="FMO/QSO/UID/123");
+ // Like FMO Passport v0.6.19/v0.6.24: always subscribe FMO/DM/<uid>, plus per-relay SRV/<uid> topics.
+ assert(subscriptions.size()==previous_subs+8&&subscriptions[previous_subs+1]=="FMO/DM/123"&&subscriptions[previous_subs+4]=="FMO/SERVER_INFO"&&subscriptions[previous_subs+5]=="FMO/SERVER_INFO/SRV/456"&&subscriptions[previous_subs+6]=="FMO/REGU/MUTELIST/SRV/456"&&subscriptions.back()=="FMO/QSO/UID/123");
+ {
+  // Verify v0.6.24 SERVER_INFO/SRV/<uid> binary online/peak parsing and bounds.
+  const uint8_t ok_si[8]={12,0,0,0,34,0,0,0};
+  const uint8_t bad_si[8]={1,4,0,0,34,0,0,0}; // online=1025 > 1024
+  feed("FMO/SERVER_INFO/SRV/456",reinterpret_cast<const char *>(ok_si),sizeof(ok_si),0,sizeof(ok_si));
+  uint32_t srv_online=0;assert(mqtt_connections.read(mono,&srv_online)&&srv_online==12);
+  feed("FMO/SERVER_INFO/SRV/456",reinterpret_cast<const char *>(bad_si),sizeof(bad_si),0,sizeof(bad_si));
+  assert(mqtt_connections.read(mono,&srv_online)&&srv_online==12);
+  // Verify v0.6.24 REGU/MUTELIST/SRV/<uid> CSV mute list parsing.
+  feed("FMO/REGU/MUTELIST/SRV/456","BG5XYZ,BI4TES",13,0,13);
+  assert(mqtt_mutelist->is_muted("BG5XYZ")&&mqtt_mutelist->is_muted("BI4TES")&&!mqtt_mutelist->is_muted("BG0OK"));
+  feed("FMO/REGU/MUTELIST/SRV/456","",0,0,0);
+  assert(!mqtt_mutelist->is_muted("BG5XYZ")&&mqtt_mutelist->size()==0);
+ }
  const int pending=dm_subscription;
  assert(pending>0);
  const char invite[]="DMHELLO,456,BG5ABC";

@@ -13,6 +13,7 @@ void fmo_http_roll_heard(unsigned uid,unsigned stream,unsigned utc,const char *c
                          const char *frequency,const char *rig,const char *antenna);
 void fmo_http_stop_lan();
 bool fmo_http_lan_active();
+bool fmo_http_refresh_guest_secret();
 // The MQTT connection owns the mute list and confirms changes through broadcasts.
 bool fmo_app_get_mutes(char (&calls)[32][13],unsigned *count,bool *known,unsigned *relay_session);
 enum class FmoMuteResult { Submitted, Unchanged, Offline, RelayChanged, NoSnapshot, Pending, Full, Failed };

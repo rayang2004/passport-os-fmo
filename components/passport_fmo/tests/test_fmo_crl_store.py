@@ -32,14 +32,15 @@ void home_storage_release(void);
 #include <sys/stat.h>
 #include <unistd.h>
 using namespace fmo;
-std::map<std::string,std::vector<uint8_t>> persisted,pending;
+std::map<std::string,std::vector<uint8_t>> persisted,pending;std::set<std::string> pending_erase;
 bool fail_nvs_read=false,fail_nvs_write_open=false,fail_set=false,fail_commit=false,immediate_set=false;
 unsigned nvs_handles=0;
 int nvs_open(const char *name,int mode,int *out){assert(!strcmp(name,"fmo_os"));if((mode==NVS_READONLY&&fail_nvs_read)||(mode==NVS_READWRITE&&fail_nvs_write_open))return -1;*out=mode;++nvs_handles;return 0;}
 void nvs_close(int){assert(nvs_handles);--nvs_handles;}
 int nvs_get_blob(int,const char *key,void *out,size_t *size){if(fail_nvs_read)return -1;auto i=persisted.find(key);if(i==persisted.end())return ESP_ERR_NVS_NOT_FOUND;if(*size<i->second.size())return -1;*size=i->second.size();memcpy(out,i->second.data(),*size);return 0;}
-int nvs_set_blob(int,const char *key,const void *data,size_t size){if(fail_set)return -1;const auto *p=static_cast<const uint8_t *>(data);pending[key]={p,p+size};if(immediate_set)persisted[key]=pending[key];return 0;}
-int nvs_commit(int){if(fail_commit)return -1;for(auto &entry:pending)persisted[entry.first]=entry.second;pending.clear();return 0;}
+int nvs_set_blob(int,const char *key,const void *data,size_t size){if(fail_set)return -1;const auto *p=static_cast<const uint8_t *>(data);pending[key]={p,p+size};pending_erase.erase(key);if(immediate_set)persisted[key]=pending[key];return 0;}
+int nvs_erase_key(int,const char *key){if(fail_set)return -1;if(!persisted.count(key)&&!pending.count(key))return ESP_ERR_NVS_NOT_FOUND;pending.erase(key);pending_erase.insert(key);return 0;}
+int nvs_commit(int){if(fail_commit)return -1;for(auto &k:pending_erase)persisted.erase(k);pending_erase.clear();for(auto &entry:pending)persisted[entry.first]=entry.second;pending.clear();return 0;}
 std::string directory;bool locked=false,fail_mount=false;unsigned acquire_calls=0;bool requested_init=false;
 extern "C" int home_storage_acquire(bool init){assert(!locked);++acquire_calls;requested_init=init;if(fail_mount)return -1;locked=true;return 0;}
 extern "C" void home_storage_release(){assert(locked);locked=false;}
@@ -135,7 +136,12 @@ int main(int argc,char **argv){
  auto saved_metadata=persisted["crl_user"];persisted["crl_user"][0]^=1;recovered=revocation_restore(identity,root.c_str(),1800000051);
  assert(recovered.user==CrlRestoreResult::Unavailable&&revocation_state(identity,1800000051)==RevocationState::Revoked);persisted["crl_user"]=saved_metadata;
  assert(read(directory+"/background-a.jpg")=="existing background"&&read(directory+"/portrait.bin")=="legacy resource"&&!locked&&files.empty()&&!nvs_handles);
- puts("FMO CRL banks: actual signed proofs/NVS metadata, partial write/flush/sync/close/readback/set/commit failures, publish-before-commit, no rollback fallback, exact backup recovery, scope/CRC/reserved checks, concurrent versions and user-file preservation PASS");
+ assert(clear_crl_cache());
+ assert(!persisted.count("crl_root")&&!persisted.count("crl_user")&&persisted.count("seed"));
+ assert(load_crl_cache(CrlLevel::Root,identity,root.c_str(),1800000000,&record)==CrlCacheLoad::Missing);
+ assert(load_crl_cache(CrlLevel::User,identity,root.c_str(),1800000000,&record)==CrlCacheLoad::Missing);
+ assert(read(directory+"/background-a.jpg")=="existing background"&&read(directory+"/portrait.bin")=="legacy resource"&&!locked&&files.empty()&&!nvs_handles);
+ puts("FMO CRL banks: actual signed proofs/NVS metadata, partial write/flush/sync/close/readback/set/commit failures, publish-before-commit, no rollback fallback, exact backup recovery, scope/CRC/reserved checks, concurrent versions, clear_crl_cache and user-file preservation PASS");
 }
 '''
 source=source.replace('0:::fread','0: ::fread').replace('-1:::fsync','-1: ::fsync')
@@ -145,7 +151,7 @@ with tempfile.TemporaryDirectory(prefix='fmo-crl-store-') as d:
     (p/'crl16.json').write_text(json.dumps(crl(16,True,future=True)))
     (p/'crl12other.json').write_text(json.dumps(crl(12,False)));(p/'root5.json').write_text(json.dumps(crl(5,False,root_level=True)))
     (p/'esp_err.h').write_text('#pragma once\ntypedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_FAIL -1\n')
-    (p/'nvs.h').write_text('#pragma once\n#include <stddef.h>\n#include "esp_err.h"\ntypedef int nvs_handle_t;\n#define NVS_READONLY 0\n#define NVS_READWRITE 1\n#define ESP_ERR_NVS_NOT_FOUND 0x1102\nint nvs_open(const char*,int,int*);\nvoid nvs_close(int);\nint nvs_get_blob(int,const char*,void*,size_t*);\nint nvs_set_blob(int,const char*,const void*,size_t);\nint nvs_commit(int);\n')
+    (p/'nvs.h').write_text('#pragma once\n#include <stddef.h>\n#include "esp_err.h"\ntypedef int nvs_handle_t;\n#define NVS_READONLY 0\n#define NVS_READWRITE 1\n#define ESP_ERR_NVS_NOT_FOUND 0x1102\nint nvs_open(const char*,int,int*);\nvoid nvs_close(int);\nint nvs_get_blob(int,const char*,void*,size_t*);\nint nvs_set_blob(int,const char*,const void*,size_t);\nint nvs_erase_key(int,const char*);\nint nvs_commit(int);\n')
     (p/'test.cc').write_text(source.replace('STORE_SOURCE',str(root/'components/passport_fmo/src/fmo_crl_store.cc')))
     subprocess.run(['c++','-std=c++17','-pthread','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-fsanitize=address,undefined','-g','-I'+d,'-Imain','-Icomponents/passport_fmo/src','-Itests/vendor/cjson',str(p/'test.cc'),'components/passport_fmo/src/fmo_crypto.cc','components/passport_fmo/src/fmo_wire.cc','components/passport_fmo/src/fmo_revocation_service.cc','components/passport_fmo/src/fmo_aprs.cc','tests/vendor/cjson/cJSON.c','-lsodium','-o',str(p/'test')],cwd=root,check=True)
     subprocess.run([str(p/'test'),d],cwd=root,check=True)

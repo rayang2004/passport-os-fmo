@@ -51,6 +51,21 @@ bool create_identity(std::string *error){
     esp_fill_random(seed,sizeof(seed));e=nvs_set_blob(h,"seed",seed,sizeof(seed));if(e==ESP_OK)e=nvs_commit(h);nvs_close(h);sodium_memzero(seed,sizeof(seed));
     return e==ESP_OK||failure(error,"身份保存未确认，请重试");
 }
+bool reset_identity(std::string *error){
+    std::lock_guard<std::mutex> guard(mutex);
+    nvs_handle_t h;
+    const auto opened=nvs_open(kNamespace,NVS_READWRITE,&h);
+    if(opened==ESP_ERR_NVS_NOT_FOUND)return true;
+    if(opened!=ESP_OK)return failure(error,"身份存储不可用");
+    esp_err_t e=ESP_OK;
+    for(const char *k:{"seed","cert","ent_dm","crl_root","crl_user"}){
+        const auto r=nvs_erase_key(h,k);
+        if(r!=ESP_OK&&r!=ESP_ERR_NVS_NOT_FOUND){e=r;break;}
+    }
+    if(e==ESP_OK)e=nvs_commit(h);
+    nvs_close(h);
+    return e==ESP_OK||failure(error,"重置身份未确认，请重试");
+}
 bool public_identity(std::string *pub,Credential *c,std::string *error,std::string *expired_fingerprint){
     std::lock_guard<std::mutex> guard(mutex);uint8_t seed[32],pk[32],sk[64];
     if(expired_fingerprint)expired_fingerprint->clear();

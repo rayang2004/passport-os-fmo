@@ -17,4 +17,5 @@ CrlCacheLoad load_crl_cache(CrlLevel level,const Credential &identity,const char
 // reserved for an explicit user write to a verified-erased partition.
 bool save_crl_cache(CrlLevel level,const Credential &identity,const char *root_json,uint32_t now,
                     const uint8_t *proof,size_t size,bool initialize_blank=false);
+bool clear_crl_cache();
 }

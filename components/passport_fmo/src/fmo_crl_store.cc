@@ -127,4 +127,29 @@ bool save_crl_cache(CrlLevel level,const Credential &identity,const char *root_j
     // either persisted metadata value remains readable; never delete it here.
     return result==ESP_OK;
 }
+bool clear_crl_cache(){
+    std::lock_guard<std::mutex> lock(store_mutex);
+    bool nvs_ok=true;
+    nvs_handle_t handle;
+    const auto opened=nvs_open("fmo_os",NVS_READWRITE,&handle);
+    if(opened==ESP_OK){
+        for(const CrlLevel level:{CrlLevel::Root,CrlLevel::User}){
+            const auto e=nvs_erase_key(handle,key(level));
+            if(e!=ESP_OK&&e!=ESP_ERR_NVS_NOT_FOUND)nvs_ok=false;
+        }
+        if(nvs_ok&&nvs_commit(handle)!=ESP_OK)nvs_ok=false;
+        nvs_close(handle);
+    }else if(opened!=ESP_ERR_NVS_NOT_FOUND){
+        nvs_ok=false;
+    }
+    if(fmo_storage_acquire(false)==ESP_OK){
+        Release release;
+        for(const CrlLevel level:{CrlLevel::Root,CrlLevel::User}){
+            for(unsigned bank=0;bank<2;++bank){
+                unlink(path(level,bank).c_str());
+            }
+        }
+    }
+    return nvs_ok;
+}
 }

@@ -6,13 +6,14 @@ import base64, hashlib, hmac, os, struct, subprocess, tempfile, zlib
 
 root = Path(__file__).resolve().parents[3]
 
-GUEST_SECRET = b"938eb6723056378f06de33994b026f0f99280f3bbd62e5dae974b6e3db944ba7"
+GUEST_SECRET = b"4ff85373041d9b1a0cd6d1d5a64ebce2bc818fd4270c841e0c97fea95a497727"
+ROTATED_SECRET = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 JWT_HEADER = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
 
 def b64url(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).decode().rstrip("=")
 
-def expected_guest_jwt(callsign: str, uid: int, now: int) -> str:
+def expected_guest_jwt(callsign: str, uid: int, now: int, secret: bytes = GUEST_SECRET) -> str:
     bare = callsign[2:] if callsign.startswith("P-") and len(callsign) >= 5 else callsign
     user = f"P-{bare}"
     if now >= 1700000000:
@@ -20,7 +21,7 @@ def expected_guest_jwt(callsign: str, uid: int, now: int) -> str:
     else:
         payload = f'{{"sub":"{user}","username":"{user}","client_attrs":{{"callsign":"{user}","uid":"{uid}"}}}}'
     signing_input = f"{JWT_HEADER}.{b64url(payload.encode())}"
-    sig = hmac.new(GUEST_SECRET, signing_input.encode(), hashlib.sha256).digest()
+    sig = hmac.new(secret, signing_input.encode(), hashlib.sha256).digest()
     return f"{signing_input}.{b64url(sig)}"
 
 def make_fbep(bid: int, pcm_samples: list[int]) -> bytes:
@@ -95,7 +96,8 @@ inline void home_storage_release(void) {
     jwt1 = expected_guest_jwt("BG0TEST", 9610042, 1800000000)
     jwt2 = expected_guest_jwt("P-BG0TEST", 9610042, 1800000000)
     jwt3 = expected_guest_jwt("P-BG0TEST", 9610042, 0)
-    assert jwt1 == jwt2
+    jwt_rot = expected_guest_jwt("P-BG0TEST", 9610042, 1800000000, ROTATED_SECRET)
+    assert jwt1 == jwt2 and jwt_rot != jwt1
 
     (tmp / "fbep6.bin").write_bytes(fbep6)
     (tmp / "fbep2.bin").write_bytes(fbep2)
@@ -267,7 +269,21 @@ int main() {{
     assert(fmo::guest_jwt_password(c, 0u, &jwt));
     assert(jwt == "{jwt3}");
 
-    std::puts("FMO Roger Beep (builtin dual-tone, FBEP parser, dual-bank SPIFFS, fallback) + builtin relay guest-jwt HS256: PASS");
+    // 4b. notice.txt #JWT parsing and runtime guest JWT secret rotation
+    char parsed_secret[65]{{}};
+    const char *bare_only = "JWT: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n";
+    assert(!fmo::parse_notice_jwt_secret(bare_only, std::strlen(bare_only), parsed_secret));
+    const char *bad_len = "#JWT: 0123456789abcdef\\n";
+    assert(!fmo::parse_notice_jwt_secret(bad_len, std::strlen(bad_len), parsed_secret));
+    const char *good_notice = "FILTER: *\\r\\n#JWT: 0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\\r\\n";
+    assert(fmo::parse_notice_jwt_secret(good_notice, std::strlen(good_notice), parsed_secret));
+    assert(std::strcmp(parsed_secret, "{ROTATED_SECRET.decode()}") == 0);
+    assert(!fmo::set_guest_jwt_secret("short"));
+    assert(fmo::set_guest_jwt_secret(parsed_secret));
+    assert(fmo::guest_jwt_password(c, 1800000000u, &jwt));
+    assert(jwt == "{jwt_rot}");
+
+    std::puts("FMO Roger Beep (builtin dual-tone, FBEP parser, dual-bank SPIFFS, fallback) + builtin relay guest-jwt HS256 & notice.txt rotation: PASS");
     return 0;
 }}
 ''')

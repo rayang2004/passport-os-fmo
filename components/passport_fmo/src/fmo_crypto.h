@@ -77,6 +77,8 @@ bool is_builtin_relay(const Relay &relay);
 bool is_official_interop_relay(const char *callsign);
 bool is_own_relay(const char *relay_callsign, const char *own_callsign);
 bool guest_jwt_password(const Credential &credential, uint32_t now, std::string *out);
+bool parse_notice_jwt_secret(const char *text, size_t size, char out[65]);
+bool set_guest_jwt_secret(const char *hex_64);
 void mqtt_username_for_relay(const Credential &credential, const Relay &relay, char out[20]);
 // Optional public discovery chain is supplied by the caller, never by APRS.
 // Each candidate is verified against its configured root before acceptance.

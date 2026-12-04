@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <cstdio>
 #include <cstdlib>
@@ -353,6 +354,58 @@ void mqtt_username_for_relay(const Credential &c,const Relay &r,char out[20]){
     }
     std::snprintf(out,20,"%.12s",c.callsign);
 }
+namespace {
+std::mutex g_guest_secret_mu;
+char g_guest_secret[65]{};
+bool valid_hex64(const char *s,size_t n){
+    if(!s||n!=64)return false;
+    for(size_t i=0;i<64;++i){
+        const char c=s[i];
+        if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')))return false;
+    }
+    return true;
+}
+}
+bool parse_notice_jwt_secret(const char *text,size_t size,char out[65]){
+    if(out)out[0]=0;
+    if(!text||!size||!out)return false;
+    bool found=false;
+    char candidate[65]{};
+    size_t pos=0;
+    while(pos<size){
+        size_t end=pos;
+        while(end<size&&text[end]!='\n'&&text[end]!='\r')++end;
+        // Match FMO Passport v0.6.24: require "#JWT:" prefix; ignore bare "JWT:".
+        if(end-pos>=5&&!std::memcmp(text+pos,"#JWT:",5)){
+            size_t p=pos+5;
+            while(p<end&&(text[p]==' '||text[p]=='\t'))++p;
+            size_t q=p;
+            while(q<end&&text[q]!=' '&&text[q]!='\t')++q;
+            if(valid_hex64(text+p,q-p)){
+                for(size_t i=0;i<64;++i){
+                    const char c=text[p+i];
+                    candidate[i]=(c>='A'&&c<='F')?char(c-'A'+'a'):c;
+                }
+                candidate[64]=0;
+                found=true;
+            }
+        }
+        pos=end;
+        while(pos<size&&(text[pos]=='\n'||text[pos]=='\r'))++pos;
+    }
+    if(found)std::memcpy(out,candidate,65);
+    return found;
+}
+bool set_guest_jwt_secret(const char *hex_64){
+    if(!hex_64||!valid_hex64(hex_64,strnlen(hex_64,65)))return false;
+    std::lock_guard<std::mutex> lock(g_guest_secret_mu);
+    for(size_t i=0;i<64;++i){
+        const char c=hex_64[i];
+        g_guest_secret[i]=(c>='A'&&c<='F')?char(c-'A'+'a'):c;
+    }
+    g_guest_secret[64]=0;
+    return true;
+}
 bool guest_jwt_password(const Credential &c,uint32_t now,std::string *out){
     if(!out||!callsign(c.callsign))return false;
     const char *bare=bare_callsign(c.callsign);
@@ -371,15 +424,21 @@ bool guest_jwt_password(const Credential &c,uint32_t now,std::string *out){
     }
     if(len<=0||static_cast<size_t>(len)>=sizeof(payload))return false;
     static constexpr char kJwtHeader[]="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
-    static constexpr char kGuestSecret[]="938eb6723056378f06de33994b026f0f99280f3bbd62e5dae974b6e3db944ba7";
+    static constexpr char kGuestSecret[]="4ff85373041d9b1a0cd6d1d5a64ebce2bc818fd4270c841e0c97fea95a497727";
+    char secret_buf[65]{};
+    {
+        std::lock_guard<std::mutex> lock(g_guest_secret_mu);
+        std::memcpy(secret_buf,g_guest_secret[0]?g_guest_secret:kGuestSecret,65);
+    }
     std::string signing_input=std::string(kJwtHeader)+"."+base64url(reinterpret_cast<const uint8_t *>(payload),static_cast<size_t>(len));
     crypto_auth_hmacsha256_state st{};
     uint8_t mac[crypto_auth_hmacsha256_BYTES]{};
-    crypto_auth_hmacsha256_init(&st,reinterpret_cast<const uint8_t *>(kGuestSecret),sizeof(kGuestSecret)-1);
+    crypto_auth_hmacsha256_init(&st,reinterpret_cast<const uint8_t *>(secret_buf),64);
     crypto_auth_hmacsha256_update(&st,reinterpret_cast<const uint8_t *>(signing_input.data()),signing_input.size());
     crypto_auth_hmacsha256_final(&st,mac);
     *out=signing_input+"."+base64url(mac,sizeof(mac));
     sodium_memzero(mac,sizeof(mac));
+    sodium_memzero(secret_buf,sizeof(secret_buf));
     return true;
 }
 bool broadcast_frame(const Credential &c,const uint8_t sk[64],const BroadcastConfig &cfg,BroadcastKind kind,uint32_t server,uint32_t now,std::string *out,const char *stamp_style){

@@ -78,7 +78,7 @@ TaskHandle_t worker;
 QueueHandle_t queue;
 uint8_t *rx_storage;
 std::atomic<bool> stop_requested{false},running{false},talk_requested{false},connected{false},switch_requested{false};
-std::atomic<uint32_t> dm_local_uid{0},dm_peer_uid{0},dm_entitled_until{0};
+std::atomic<uint32_t> dm_local_uid{0},dm_peer_uid{0},dm_entitled_until{0},mqtt_relay_uid{0};
 std::atomic<bool> dm_hangup{false},dm_remote_bye{false},dm_initiated{false};
 // Positive values are the message ID of the outstanding MQTT subscription.
 constexpr int kDmSubscriptionReady=-1,kDmSubscriptionDenied=-2;
@@ -952,6 +952,14 @@ void event(void *,esp_event_base_t,int32_t id,void *data){
         dm_subscription=dm_local_uid?subscribe_dm(e->client,dm_local_uid):0;
         esp_mqtt_client_subscribe(e->client,"FMO/REGU/MUTELIST/#",1);
         esp_mqtt_client_subscribe(e->client,"$SYS/brokers/+/stats/connections/count",0);
+        esp_mqtt_client_subscribe(e->client,"FMO/SERVER_INFO",0);
+        if(const uint32_t srv_uid=mqtt_relay_uid.load()){
+            char topic[40];
+            std::snprintf(topic,sizeof(topic),"FMO/SERVER_INFO/SRV/%lu",static_cast<unsigned long>(srv_uid));
+            esp_mqtt_client_subscribe(e->client,topic,0);
+            std::snprintf(topic,sizeof(topic),"FMO/REGU/MUTELIST/SRV/%lu",static_cast<unsigned long>(srv_uid));
+            esp_mqtt_client_subscribe(e->client,topic,1);
+        }
         if(link_qso){
             link_qso->reset();
             char topic[24];fmo::link_qso_topic(dm_local_uid,topic);
@@ -981,6 +989,10 @@ void event(void *,esp_event_base_t,int32_t id,void *data){
         if(id==MQTT_EVENT_ERROR){
             const auto *error=e->error_handle;
             if(error&&error->error_type==MQTT_ERROR_TYPE_CONNECTION_REFUSED){
+                if(connected.load()){
+                    // Match FMO Passport v0.6.24: ignore stale/transient connect-refused while link is still up.
+                    return;
+                }
                 // MQTT 3.1.1 CONNACK codes 4 and 5 mean bad credentials or not authorized.
                 const int code=error->connect_return_code;
                 mqtt_connection=(code==4||code==5)?State::AuthenticationRejected:State::BrokerRejected;
@@ -1030,6 +1042,7 @@ void event(void *,esp_event_base_t,int32_t id,void *data){
             }
         }
         else if(kind==fmo::MqttKind::NodeConnections){uint32_t count;if(fmo::node_connection_count(assembly,e->total_data_len,&count))mqtt_connections.update(count,esp_timer_get_time());}
+        else if(kind==fmo::MqttKind::ServerInfo){uint32_t online=0;if(fmo::parse_server_info(assembly,static_cast<size_t>(e->total_data_len),&online))mqtt_connections.update(online,esp_timer_get_time());}
         else if(kind==fmo::MqttKind::MuteList){mqtt_mutelist->apply_topic(mqtt_inbox.last_topic,assembly,static_cast<size_t>(e->total_data_len));}
         else if(kind==fmo::MqttKind::LinkQso&&connected&&link_qso&&
                 fmo::link_qso_topic_matches(mqtt_inbox.last_topic,qso_uid)&&
@@ -1044,7 +1057,7 @@ void close_mqtt(){
     connected=false;talk_requested=false;
     if(mqtt){esp_mqtt_client_stop(mqtt);esp_mqtt_client_destroy(mqtt);mqtt=nullptr;}
     link_qso.reset();
-    dm_local_uid=0;dm_peer_uid=0;dm_subscription=0;dm_hangup=false;dm_remote_bye=false;dm_initiated=false;dm_invitation.clear();mqtt_inbox.reset();mqtt_connections.reset();mqtt_mutelist.reset();mqtt_connection=fmo::MqttConnection::Connecting;if(queue)xQueueReset(queue);
+    dm_local_uid=0;dm_peer_uid=0;dm_subscription=0;mqtt_relay_uid=0;dm_hangup=false;dm_remote_bye=false;dm_initiated=false;dm_invitation.clear();mqtt_inbox.reset();mqtt_connections.reset();mqtt_mutelist.reset();mqtt_connection=fmo::MqttConnection::Connecting;if(queue)xQueueReset(queue);
 }
 bool start_mqtt(const fmo::Credential &identity,const uint8_t *secret,const fmo::Relay &relay,std::string *uri,std::string *password){
     std::lock_guard<std::mutex> lock(mute_mqtt_lifetime);
@@ -1064,10 +1077,11 @@ bool start_mqtt(const fmo::Credential &identity,const uint8_t *secret,const fmo:
     mqtt_mutelist.reset(new(std::nothrow) fmo::MuteList);
     if(!mqtt_mutelist){esp_mqtt_client_destroy(mqtt);mqtt=nullptr;return false;}
     dm_local_uid=builtin?0:identity.uid;
+    mqtt_relay_uid=builtin?1845u:relay.uid;
     if(fmo::link_qso_uid(dm_local_uid)&&fmo::link_qso_enabled())link_qso.reset(new(std::nothrow) fmo::LinkQsoInbox);
     dm_entitled_until=builtin?0:fmo::load_direct_call_entitlement(identity,time(nullptr));
     mqtt_connection=fmo::MqttConnection::Connecting;
-    if(esp_mqtt_client_register_event(mqtt,static_cast<esp_mqtt_event_id_t>(ESP_EVENT_ANY_ID),event,nullptr)!=ESP_OK||esp_mqtt_client_start(mqtt)!=ESP_OK){esp_mqtt_client_destroy(mqtt);mqtt=nullptr;mqtt_mutelist.reset();link_qso.reset();dm_local_uid=0;mqtt_connection=fmo::MqttConnection::LocalSetupFailed;return false;}
+    if(esp_mqtt_client_register_event(mqtt,static_cast<esp_mqtt_event_id_t>(ESP_EVENT_ANY_ID),event,nullptr)!=ESP_OK||esp_mqtt_client_start(mqtt)!=ESP_OK){esp_mqtt_client_destroy(mqtt);mqtt=nullptr;mqtt_mutelist.reset();link_qso.reset();dm_local_uid=0;mqtt_relay_uid=0;mqtt_connection=fmo::MqttConnection::LocalSetupFailed;return false;}
     return true;
 }
 bool socket_write(int fd,const char *data,size_t size){
@@ -2372,6 +2386,9 @@ void run(void *){
             close_mqtt();
             show(fmo::is_builtin_relay(selected)?"正在连接内置中继":"正在认证中继");
             show_relay(selected,servers,time(nullptr));
+#ifdef ESP_PLATFORM
+            if(fmo::is_builtin_relay(selected))fmo_http_refresh_guest_secret();
+#endif
             ESP_LOGI("fmo","MQTT connect %s:%u (auth=%s)",selected.host,static_cast<unsigned>(selected.port),fmo::is_builtin_relay(selected)?"guest-jwt":"sas4");
             const bool started=start_mqtt(identity,secret,selected,&uri,&password);
             if(!started)ESP_LOGW("fmo","MQTT start failed");
