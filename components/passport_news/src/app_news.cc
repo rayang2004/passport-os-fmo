@@ -107,10 +107,11 @@ void ensure_mutex() {
 void nvs_load_url(char *out, size_t cap) {
     out[0] = '\0';
     nvs_handle_t h = 0;
-    if (nvs_open(kNvsNs, NVS_READONLY, &h) != ESP_OK) return;
-    size_t len = cap;
-    if (nvs_get_str(h, kNvsKeyUrl, out, &len) != ESP_OK) out[0] = '\0';
-    nvs_close(h);
+    if (nvs_open(kNvsNs, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = cap;
+        if (nvs_get_str(h, kNvsKeyUrl, out, &len) != ESP_OK) out[0] = '\0';
+        nvs_close(h);
+    }
     // Strip trailing slash for clean URL joining
     size_t n = std::strlen(out);
     while (n > 0 && (out[n - 1] == '/' || out[n - 1] == ' ' || out[n - 1] == '\r' || out[n - 1] == '\n')) {

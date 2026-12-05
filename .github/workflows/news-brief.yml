@@ -15,14 +15,10 @@ jobs:
   build-brief:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install edge-tts
-        run: pip install --no-cache-dir edge-tts
+        run: python3 -m pip install --no-cache-dir edge-tts
 
       - name: Fetch news, summarize and synthesize MP3
         env:
@@ -33,9 +29,13 @@ jobs:
         run: python3 news-brief-server/generate_brief.py news-brief-out
 
       - name: Publish to gh-pages branch
-        uses: peaceiris/actions-gh-pages@v4
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_branch: gh-pages
-          publish_dir: ./news-brief-out
-          force_orphan: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd news-brief-out
+          git init -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest.json latest.mp3
+          git commit -m "chore: update daily news brief"
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages:gh-pages
