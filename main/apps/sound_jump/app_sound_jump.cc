@@ -62,7 +62,7 @@ void draw(lv_event_t *e){
   if(p.kind==SJ_MOVING){block(x+8,y+29,4,2,top);block(x+p.w-12,y+29,4,2,top);}
   if(p.spike)for(int k=0;k<2;k++)for(int row=0;row<6;row++)block(x+p.spike+k*8+3-row/2,y-12+row*2,2+row,2,red);
   if(sj_is_checkpoint(&game,i)||i+1==l->count){
-   int fx=x+p.w-10;block(fx,y-32,2,32,ui_theme_get()==UI_THEME_PLAYFUL?gold:UI_TEXT);
+   int fx=x+p.w-10;block(fx,y-32,2,32,UI_TEXT);
    block(fx-13,y-32,13,9,i==game.checkpoint?mint:gold);block(fx-9,y-23,9,3,i==game.checkpoint?mint:gold);
   }
   if(i>0&&i+1<l->count&&!(game.notes&(1u<<i))){
@@ -205,8 +205,7 @@ void start(){
  lv_obj_set_width(hint,152);
  track=ui_pixel_panel_create(screen,16,259,208,6,UI_BORDER);lv_obj_set_style_border_width(track,0,0);
  meter=ui_pixel_panel_create(screen,16,259,2,6,gold);lv_obj_set_style_border_width(meter,0,0);
- ready_rule=text(screen,"长声跳远，短声跳近",12,91,216,22,&buddy_font_16,
-                 ui_theme_get()==UI_THEME_PLAYFUL?gold:UI_TEXT);
+ ready_rule=text(screen,"长声跳远，短声跳近",12,91,216,22,&buddy_font_16,UI_TEXT);
  lv_obj_set_style_text_align(ready_rule,LV_TEXT_ALIGN_CENTER,0);
  auto *rule=ui_pixel_panel_create(screen,12,272,216,1,UI_BORDER);lv_obj_set_style_border_width(rule,0,0);
  footer=text(screen,"",12,276,216,20,&buddy_font_16,UI_TEXT);

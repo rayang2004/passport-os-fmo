@@ -171,4 +171,21 @@ if [ -d components/passport_fmo/tests ]; then
         python3 "$plugin_test"
     done
 fi
+if [ -f components/passport_perch/tests/test_perch_synth.cc ]; then
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror \
+        -Icomponents/passport_perch/src \
+        -c components/passport_perch/src/perch_bird_data.c -o "$test_dir/perch_bird_data.o"
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror \
+        -Icomponents/passport_perch/src \
+        -c components/passport_perch/src/perch_calibration.c -o "$test_dir/perch_calibration.o"
+    "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -Icomponents/passport_perch/src \
+        components/passport_perch/tests/test_perch_synth.cc \
+        "$test_dir/perch_bird_data.o" \
+        "$test_dir/perch_calibration.o" \
+        components/passport_perch/src/perch_synth.cc \
+        components/passport_perch/src/perch_chorus.cc \
+        -lm -o "$test_dir/perch-synth"
+    "$test_dir/perch-synth"
+fi
 echo "Host regression tests: PASS"

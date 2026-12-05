@@ -1,0 +1,196 @@
+#include "perch_ambient.h"
+
+#include <string.h>
+
+#ifdef ESP_PLATFORM
+// Public libopus caller-storage API exported by esp_audio_codec 2.5.0
+extern "C" {
+struct OpusDecoder;
+int opus_decoder_get_size(int channels);
+int opus_decoder_init(OpusDecoder *state, int32_t sample_rate, int channels);
+int opus_decode(OpusDecoder *state, const unsigned char *data, int32_t len,
+                int16_t *pcm, int frame_size, int decode_fec);
+
+extern const uint8_t _binary_forest_wind_pamb_start[];
+extern const uint8_t _binary_forest_wind_pamb_end[];
+extern const uint8_t _binary_mountain_stream_pamb_start[];
+extern const uint8_t _binary_mountain_stream_pamb_end[];
+extern const uint8_t _binary_forest_rain_pamb_start[];
+extern const uint8_t _binary_forest_rain_pamb_end[];
+}
+#endif
+
+namespace {
+
+constexpr size_t kPambHeaderBytes = 12;
+
+inline uint16_t rd_u16(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t rd_u32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+#ifdef ESP_PLATFORM
+OpusDecoder *s_dec = nullptr;
+const uint8_t *s_data = nullptr;
+size_t s_data_len = 0;
+size_t s_cursor = kPambHeaderBytes;
+perch_ambient_bed_t s_bed = PERCH_BED_NONE;
+
+bool get_bed_blob(perch_ambient_bed_t bed, const uint8_t *&start, size_t &len) {
+    switch (bed) {
+        case PERCH_BED_FOREST_WIND:
+            start = _binary_forest_wind_pamb_start;
+            len = static_cast<size_t>(_binary_forest_wind_pamb_end - _binary_forest_wind_pamb_start);
+            return true;
+        case PERCH_BED_MOUNTAIN_STREAM:
+            start = _binary_mountain_stream_pamb_start;
+            len = static_cast<size_t>(_binary_mountain_stream_pamb_end - _binary_mountain_stream_pamb_start);
+            return true;
+        case PERCH_BED_FOREST_RAIN:
+            start = _binary_forest_rain_pamb_start;
+            len = static_cast<size_t>(_binary_forest_rain_pamb_end - _binary_forest_rain_pamb_start);
+            return true;
+        default:
+            start = nullptr;
+            len = 0;
+            return false;
+    }
+}
+#endif
+
+}  // namespace
+
+bool perch_ambient_validate_pamb(const uint8_t *data, size_t len, uint32_t *out_frames) {
+    if (!data || len < kPambHeaderBytes) return false;
+    if (data[0] != 'P' || data[1] != 'A' || data[2] != 'M' || data[3] != 'B') return false;
+    uint16_t sr = rd_u16(data + 4);
+    uint16_t fs = rd_u16(data + 6);
+    uint32_t fc = rd_u32(data + 8);
+    if (sr != 24000u || fs != PERCH_AMBIENT_FRAME_SAMPLES || fc == 0u) return false;
+
+    size_t pos = kPambHeaderBytes;
+    uint32_t count = 0;
+    while (pos + 2 <= len && count < fc) {
+        uint16_t flen = rd_u16(data + pos);
+        pos += 2;
+        if (flen == 0 || pos + flen > len) return false;
+        pos += flen;
+        ++count;
+    }
+    if (count != fc) return false;
+    if (out_frames) *out_frames = fc;
+    return true;
+}
+
+bool perch_ambient_init(void *storage, size_t storage_bytes) {
+#ifdef ESP_PLATFORM
+    if (!storage) return false;
+    int need = opus_decoder_get_size(1);
+    if (need <= 0 || static_cast<size_t>(need) > storage_bytes) return false;
+    OpusDecoder *dec = reinterpret_cast<OpusDecoder *>(storage);
+    if (opus_decoder_init(dec, 24000, 1) != 0) return false;
+    s_dec = dec;
+    s_data = nullptr;
+    s_data_len = 0;
+    s_cursor = kPambHeaderBytes;
+    s_bed = PERCH_BED_NONE;
+    return true;
+#else
+    (void)storage;
+    (void)storage_bytes;
+    return true;
+#endif
+}
+
+bool perch_ambient_select(perch_ambient_bed_t bed) {
+#ifdef ESP_PLATFORM
+    if (bed == PERCH_BED_NONE) {
+        s_bed = PERCH_BED_NONE;
+        s_data = nullptr;
+        s_data_len = 0;
+        s_cursor = kPambHeaderBytes;
+        return true;
+    }
+    const uint8_t *blob = nullptr;
+    size_t len = 0;
+    if (!get_bed_blob(bed, blob, len)) return false;
+    if (!perch_ambient_validate_pamb(blob, len, nullptr)) return false;
+    if (s_dec) {
+        opus_decoder_init(s_dec, 24000, 1);
+    }
+    s_bed = bed;
+    s_data = blob;
+    s_data_len = len;
+    s_cursor = kPambHeaderBytes;
+    return true;
+#else
+    (void)bed;
+    return true;
+#endif
+}
+
+perch_ambient_bed_t perch_ambient_current(void) {
+#ifdef ESP_PLATFORM
+    return s_bed;
+#else
+    return PERCH_BED_NONE;
+#endif
+}
+
+bool perch_ambient_decode_frame(int16_t out[PERCH_AMBIENT_FRAME_SAMPLES]) {
+#ifdef ESP_PLATFORM
+    if (!s_dec || !s_data || s_bed == PERCH_BED_NONE) {
+        memset(out, 0, PERCH_AMBIENT_FRAME_SAMPLES * sizeof(int16_t));
+        return false;
+    }
+    if (s_cursor + 2 > s_data_len) {
+        s_cursor = kPambHeaderBytes;
+    }
+    uint16_t flen = rd_u16(s_data + s_cursor);
+    s_cursor += 2;
+    if (flen == 0 || s_cursor + flen > s_data_len) {
+        s_cursor = kPambHeaderBytes;
+        flen = rd_u16(s_data + s_cursor);
+        s_cursor += 2;
+    }
+    const unsigned char *pkt = s_data + s_cursor;
+    s_cursor += flen;
+    if (s_cursor >= s_data_len) {
+        s_cursor = kPambHeaderBytes;
+    }
+
+    int decoded = opus_decode(s_dec, pkt, static_cast<int32_t>(flen), out, PERCH_AMBIENT_FRAME_SAMPLES, 0);
+    if (decoded != PERCH_AMBIENT_FRAME_SAMPLES) {
+        memset(out, 0, PERCH_AMBIENT_FRAME_SAMPLES * sizeof(int16_t));
+        return false;
+    }
+    return true;
+#else
+    memset(out, 0, PERCH_AMBIENT_FRAME_SAMPLES * sizeof(int16_t));
+    return false;
+#endif
+}
+
+const char *perch_ambient_name_zh(perch_ambient_bed_t bed) {
+    switch (bed) {
+        case PERCH_BED_FOREST_WIND: return "清晨森林";
+        case PERCH_BED_MOUNTAIN_STREAM: return "山涧溪流";
+        case PERCH_BED_FOREST_RAIN: return "林间细雨";
+        default: return "";
+    }
+}
+
+const char *perch_ambient_name_en(perch_ambient_bed_t bed) {
+    switch (bed) {
+        case PERCH_BED_FOREST_WIND: return "Forest Wind · Opus";
+        case PERCH_BED_MOUNTAIN_STREAM: return "Mountain Stream · Opus";
+        case PERCH_BED_FOREST_RAIN: return "Forest Rain · Opus";
+        default: return "";
+    }
+}

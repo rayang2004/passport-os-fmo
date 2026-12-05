@@ -15,6 +15,15 @@ endif()
 if(CONFIG_PASSPORT_APP_MUSE OR CMAKE_BUILD_EARLY_EXPANSION)
     list(APPEND PASSPORT_OPTIONAL_REQUIRES passport_muse)
 endif()
+if(CONFIG_PASSPORT_PLUGIN_FMO OR CMAKE_BUILD_EARLY_EXPANSION)
+    list(APPEND PASSPORT_OPTIONAL_REQUIRES passport_fmo)
+endif()
+if(CONFIG_PASSPORT_PLUGIN_PERCH OR CMAKE_BUILD_EARLY_EXPANSION)
+    list(APPEND PASSPORT_OPTIONAL_REQUIRES passport_perch)
+endif()
+if(CONFIG_PASSPORT_PLUGIN_NEWS OR CMAKE_BUILD_EARLY_EXPANSION)
+    list(APPEND PASSPORT_OPTIONAL_REQUIRES passport_news)
+endif()
 if(CONFIG_PASSPORT_APP_MUSE)
     list(APPEND PASSPORT_OPTIONAL_SRCS "apps/muse/app_muse.cc" "${PASSPORT_MUSE_AVATAR}")
 endif()
@@ -106,6 +115,7 @@ idf_component_register(
         "apps/netease/netease_ui.cc"
         "apps/home/home_profile.c"
         "apps/home/home_clock.c"
+        "apps/home/home_calendar.c"
         "apps/home/home_weather.c"
         "apps/home/band_art.c"
         "apps/home/home_upload.cc"
@@ -130,7 +140,6 @@ idf_component_register(
         "fonts"
     REQUIRES
         passport_plugin_api
-        passport_fmo
         ${PASSPORT_OPTIONAL_REQUIRES}
         bsp
         esp-wifi-connect

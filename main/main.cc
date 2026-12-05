@@ -25,7 +25,9 @@
 #include "device_control.h"
 #include "apps/lists/list_service.h"
 #include "esp_log.h"
+#if defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE
 #include "passport_muse.h"
+#endif
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
@@ -352,12 +354,14 @@ static void handle_serial_command(int c) {
         app_registry_switch_to(APP_ID_SOUND_JUMP);
     } else if (c == 't') {
         app_registry_switch_to(APP_ID_POMODORO);
+#if defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE
     } else if (c == 'm') {
         app_registry_switch_to(APP_ID_MUSE);
     } else if (c == 'M') {
         if (app_registry_get_active() == APP_ID_MUSE) passport_muse_diagnostic_ble_cycle();
     } else if (c == '?') {
         passport_muse_log_diagnostics();
+#endif
     } else if (c >= '1' && c <= '9') {
         int target_id = c - '0';
         ESP_LOGI(TAG, "[SerialCmd] Direct switch to App ID %d", target_id);

@@ -9,11 +9,10 @@ extern "C" {
 #endif
 
 typedef enum {
-    UI_THEME_CLASSIC = 0,
-    UI_THEME_TRAVEL = 1,
-    UI_THEME_PLAYFUL = 2,
-    UI_THEME_NEON = 3,
-    UI_THEME_STUDIO = 4,
+    UI_THEME_NEON = 0,
+    UI_THEME_STUDIO = 1,
+    UI_THEME_AURORA = 2,
+    UI_THEME_ARCADE = 3,
     UI_THEME_COUNT,
 } ui_theme_t;
 
@@ -40,6 +39,7 @@ bool ui_theme_is_classic(void);
 bool ui_theme_is_studio(void);
 bool ui_theme_is_multicolor(void);
 uint32_t ui_theme_color(ui_color_role_t role);
+uint32_t ui_theme_bg_grad(void);
 // Dark artwork scenes keep the same hues with foregrounds suited to a dark ground.
 uint32_t ui_theme_color_on_dark(ui_color_role_t role);
 uint32_t ui_theme_portrait_color(uint8_t level);
@@ -80,7 +80,7 @@ ui_portrait_style_t ui_portrait_style_get(size_t index);
 
 #define UI_SKY        UI_BG
 #define UI_SKY_DARK   (ui_theme_is_multicolor() ? UI_SECONDARY : UI_ACCENT)
-#define UI_INK        (ui_theme_get() == UI_THEME_PLAYFUL ? UI_TEXT : UI_ON_ACCENT)
+#define UI_INK        UI_ON_ACCENT
 #define UI_PAPER      UI_SURFACE
 #define UI_GRASS      UI_SUCCESS
 #define UI_GRASS_DARK UI_SUCCESS

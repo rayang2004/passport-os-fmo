@@ -4,70 +4,69 @@
 #include <stdio.h>
 #include <string.h>
 
-static ui_theme_t s_ui_theme = UI_THEME_CLASSIC;
+static ui_theme_t s_ui_theme = UI_THEME_NEON;
 
 /* Palettes share fonts, images and layout; colour data adds no live UI tree. */
 static const uint32_t s_palettes[UI_THEME_COUNT][UI_COLOR_COUNT] = {
-    [UI_THEME_CLASSIC] = {
-        0x03120B, 0x091E14, 0x122E20, 0x37694B, 0xA8EDBB,
-        0x80AF90, 0x8CF5A6, 0xFF9585, 0x03120B, 0x8CF5A6, 0xF2CA6D,
-        0x8CF5A6, 0x8CF5A6,
-    },
-    [UI_THEME_TRAVEL] = {
-        0x181B1C, 0x202526, 0x303738, 0x59605D, 0xEEE7D6,
-        0xB3B2A5, 0xDDB36C, 0xF09B87, 0x181B1C, 0x9DB89A, 0xDDB36C,
-        0xDDB36C, 0xDDB36C,
-    },
-    [UI_THEME_PLAYFUL] = {
-        0xF5F7F6, 0xE8EFEC, 0xD7E9E1, 0x7B8885, 0x252D30,
-        0x56635F, 0xA5315B, 0xAE302E, 0xFFFFFF, 0x286B59, 0x805710,
-        0x28648B, 0xA64B29,
-    },
     [UI_THEME_NEON] = {
-        0x0A0B10, 0x17151F, 0x252B32, 0x596373, 0xF4F4F6,
-        0xA4AFC0, 0x38E8E1, 0xFF747D, 0x10131A, 0xAAEE6D, 0xFFD45A,
-        0xFF78CA, 0xFFB75E,
+        /* 赛博霓虹 Cyber Tokyo: obsidian + electric cyan + hot magenta + acid yellow */
+        0x070913, 0x10162B, 0x1A2342, 0x00A8C6, 0xF0F7FF,
+        0x8CA6C8, 0x00F0FF, 0xFF2A85, 0x070913, 0x39FF88, 0xFFE600,
+        0xFF2A85, 0xB86BFF,
     },
     [UI_THEME_STUDIO] = {
-        0x16171A, 0x212328, 0x2C3038, 0x3E434E, 0xF5F3EE,
-        0x9A9FA8, 0xFF6B35, 0xFF4D5E, 0x141210, 0x34D399, 0xFBBF24,
-        0x38BDF8, 0xC084FC,
+        /* 工业仪表 Field Ops: warm charcoal + gunmetal + safety orange + OP-1 mint */
+        0x141618, 0x1F2328, 0x2B3038, 0x454D59, 0xF4F1EA,
+        0x9CA3AE, 0xFF5500, 0xFF3B5C, 0x141210, 0x2CE5A7, 0xFFB800,
+        0x38BDF8, 0xFF8A3D,
+    },
+    [UI_THEME_AURORA] = {
+        /* 极光深空 Aurora Glass: cosmic indigo-teal + emerald + iris violet + gold */
+        0x0A0F29, 0x152542, 0x1F355C, 0x2E5382, 0xF1F7FF,
+        0x8FA9C9, 0x34D399, 0xFB7185, 0x081524, 0x34D399, 0xFBBF24,
+        0x38BDF8, 0xA78BFA,
+    },
+    [UI_THEME_ARCADE] = {
+        /* 复古掌机 Retro Arcade 16-bit: twilight indigo + turquoise + coral + coin gold */
+        0x15132B, 0x221F44, 0x312C5E, 0x5C529E, 0xFFF8E7,
+        0xA69ED1, 0x4ECDC4, 0xFF6B6B, 0x15132B, 0x6BCB77, 0xFFD93D,
+        0xFF6B6B, 0xFFD93D,
     },
 };
 
-static const uint32_t s_playful_dark[UI_COLOR_COUNT] = {
-    0x181B1C, 0x202725, 0x2D3935, 0x53605D, 0xE9EDEB,
-    0xAFBDB7, 0xF58FAA, 0xFF968A, 0x181B1C, 0x8DDFC5, 0xFFD37D,
-    0x86C9FF, 0xFFAD78,
+static const uint32_t s_bg_grad[UI_THEME_COUNT] = {
+    [UI_THEME_NEON]    = 0x120B24,
+    [UI_THEME_STUDIO]  = 0x1B1E23,
+    [UI_THEME_AURORA]  = 0x0E2B40,
+    [UI_THEME_ARCADE]  = 0x201842,
 };
 
 void ui_theme_set(ui_theme_t theme)
 {
-    s_ui_theme = (unsigned)theme < UI_THEME_COUNT ? theme : UI_THEME_CLASSIC;
+    s_ui_theme = (unsigned)theme < UI_THEME_COUNT ? theme : UI_THEME_NEON;
 }
 
 ui_theme_t ui_theme_get(void) { return s_ui_theme; }
-bool ui_theme_is_classic(void) { return s_ui_theme == UI_THEME_CLASSIC; }
+bool ui_theme_is_classic(void) { return false; }
 bool ui_theme_is_studio(void) { return s_ui_theme == UI_THEME_STUDIO; }
-bool ui_theme_is_multicolor(void)
-{
-    return s_ui_theme == UI_THEME_PLAYFUL || s_ui_theme == UI_THEME_NEON ||
-           s_ui_theme == UI_THEME_STUDIO;
-}
+bool ui_theme_is_multicolor(void) { return true; }
 uint32_t ui_theme_color(ui_color_role_t role)
 {
     if ((unsigned)role >= UI_COLOR_COUNT) role = UI_COLOR_TEXT;
     return s_palettes[s_ui_theme][role];
 }
+uint32_t ui_theme_bg_grad(void)
+{
+    return s_bg_grad[s_ui_theme];
+}
 uint32_t ui_theme_color_on_dark(ui_color_role_t role)
 {
-    if ((unsigned)role >= UI_COLOR_COUNT) role = UI_COLOR_TEXT;
-    return s_ui_theme == UI_THEME_PLAYFUL ? s_playful_dark[role] : ui_theme_color(role);
+    return ui_theme_color(role);
 }
 uint32_t ui_theme_portrait_color(uint8_t level)
 {
-    const uint32_t bg = ui_theme_color_on_dark(UI_COLOR_BG);
-    const uint32_t fg = s_ui_theme == UI_THEME_PLAYFUL ? 0xF1EEE6 : ui_theme_color_on_dark(UI_COLOR_TEXT);
+    const uint32_t bg = ui_theme_color(UI_COLOR_BG);
+    const uint32_t fg = ui_theme_color(UI_COLOR_TEXT);
     if (level > 3) level = 3;
     uint32_t color = 0;
     for (int shift = 0; shift <= 16; shift += 8) {
@@ -205,7 +204,15 @@ bool ui_pixel_set_hour_theme(int hour)
 }
 void ui_pixel_background(lv_obj_t *scr)
 {
-    lv_obj_set_style_bg_color(scr, lv_color_hex(UI_BG), 0);
+    const uint32_t top = UI_BG;
+    const uint32_t bot = ui_theme_bg_grad();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(top), 0);
+    if (bot != top) {
+        lv_obj_set_style_bg_grad_color(scr, lv_color_hex(bot), 0);
+        lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, 0);
+    } else {
+        lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_NONE, 0);
+    }
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(scr, 0, 0);
     lv_obj_set_style_pad_all(scr, 0, 0);
@@ -215,7 +222,15 @@ void ui_pixel_background(lv_obj_t *scr)
 bool ui_pixel_theme_apply(lv_obj_t *scr)
 {
     if (!scr) return false;
-    lv_obj_set_style_bg_color(scr, lv_color_hex(UI_BG), 0);
+    const uint32_t top = UI_BG;
+    const uint32_t bot = ui_theme_bg_grad();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(top), 0);
+    if (bot != top) {
+        lv_obj_set_style_bg_grad_color(scr, lv_color_hex(bot), 0);
+        lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, 0);
+    } else {
+        lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_NONE, 0);
+    }
     return true;
 }
 
@@ -234,8 +249,17 @@ lv_obj_t *ui_pixel_panel_create(lv_obj_t *parent, int x, int y, int w, int h,
 {
     lv_obj_t *panel = block(parent, x, y, w, h, color);
     lv_obj_set_style_border_color(panel, lv_color_hex(UI_BORDER), 0);
-    lv_obj_set_style_border_width(panel, ui_theme_is_classic() || ui_theme_is_studio() ? 1 : 0, 0);
-    if (ui_theme_is_studio()) lv_obj_set_style_radius(panel, 6, 0);
+    int bw = 0;
+    int rad = 0;
+    switch (s_ui_theme) {
+        case UI_THEME_NEON:    bw = 1; rad = 4; break;
+        case UI_THEME_STUDIO:  bw = 1; rad = 6; break;
+        case UI_THEME_AURORA:  bw = 1; rad = 8; break;
+        case UI_THEME_ARCADE:  bw = 2; rad = 0; break;
+        default:               bw = 1; rad = 4; break;
+    }
+    lv_obj_set_style_border_width(panel, bw, 0);
+    if (rad > 0) lv_obj_set_style_radius(panel, rad, 0);
     lv_obj_set_style_pad_all(panel, 7, 0);
     return panel;
 }
@@ -316,7 +340,7 @@ void ui_pixel_set_selected(lv_obj_t *panel, bool selected, bool enabled)
 {
     uint32_t color = selected && enabled ? UI_SURFACE_ALT : UI_SURFACE;
     lv_obj_set_style_bg_color(panel, lv_color_hex(color), 0);
-    const uint32_t active_border = ui_theme_is_studio() ? UI_ACCENT : UI_AMBER;
+    const uint32_t active_border = ui_theme_is_multicolor() ? UI_ACCENT : UI_AMBER;
     lv_obj_set_style_border_color(panel,
         lv_color_hex(selected && enabled ? active_border : UI_BORDER), 0);
 }

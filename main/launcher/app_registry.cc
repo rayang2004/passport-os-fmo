@@ -63,21 +63,21 @@ const passport_app_t *s_apps[] = {
     &g_xiaozhi_app,
     &g_radio_app,
     &g_netease_app,
-#if !defined(CONFIG_PASSPORT_APP_PODCAST) || CONFIG_PASSPORT_APP_PODCAST
+#if !defined(ESP_PLATFORM) || (defined(CONFIG_PASSPORT_APP_PODCAST) && CONFIG_PASSPORT_APP_PODCAST)
     &g_podcast_app,
 #endif
-#if !defined(CONFIG_PASSPORT_APP_AUDIOBOOK) || CONFIG_PASSPORT_APP_AUDIOBOOK
+#if !defined(ESP_PLATFORM) || (defined(CONFIG_PASSPORT_APP_AUDIOBOOK) && CONFIG_PASSPORT_APP_AUDIOBOOK)
     &g_audiobook_app,
 #endif
     &g_voice_app,
-#if !defined(CONFIG_PASSPORT_APP_MUSE) || CONFIG_PASSPORT_APP_MUSE
+#if !defined(ESP_PLATFORM) || (defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE)
     &g_muse_app,
 #endif
     &g_pomodoro_app,
     &g_stopwatch_app,
     &g_reminders_app,
     &g_lists_app,
-#if !defined(CONFIG_PASSPORT_APP_GAMES) || CONFIG_PASSPORT_APP_GAMES
+#if !defined(ESP_PLATFORM) || (defined(CONFIG_PASSPORT_APP_GAMES) && CONFIG_PASSPORT_APP_GAMES)
     &g_tetris_app,
     &g_game_app,
     &g_sound_jump_app,

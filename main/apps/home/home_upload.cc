@@ -6,7 +6,10 @@
 #include "esp_log.h"
 #include <esp_random.h>      // esp_fill_random():每次开启上传窗口换一个一次性 token
 #include "wifi_manager.h"
+#include "sdkconfig.h"
+#if defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE
 #include "passport_muse.h"
+#endif
 #include "ui/ui_palette.h"
 
 #include <cJSON.h>
@@ -201,6 +204,7 @@ static esp_err_t handler_profile_post(httpd_req_t *req) {
 }
 
 static esp_err_t send_muse_config(httpd_req_t *req) {
+#if defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE
     bool token_set = false, paired = false;
     passport_muse_config_status(&token_set, &paired);
     char proxy_host[16]; uint16_t proxy_port = 0;
@@ -217,6 +221,9 @@ static esp_err_t send_muse_config(httpd_req_t *req) {
     esp_err_t err = send_json(req, 200, json);
     cJSON_free(json);
     return err;
+#else
+    return send_json(req, 200, "{\"ok\":true,\"disabled\":true,\"token_set\":false,\"paired\":false,\"proxy_host\":\"\",\"proxy_port\":0}");
+#endif
 }
 static esp_err_t handler_muse_get(httpd_req_t *req) {
     if (!token_ok(req)) return send_json(req, 401, "{\"error\":\"unauthorized\"}");
@@ -224,6 +231,7 @@ static esp_err_t handler_muse_get(httpd_req_t *req) {
 }
 static esp_err_t handler_muse_post(httpd_req_t *req) {
     if (!token_ok(req)) return send_json(req, 401, "{\"error\":\"unauthorized\"}");
+#if defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE
     char body[512];
     if (req->content_len <= 0 || req->content_len >= sizeof(body)) return send_json(req, 400, "{\"error\":\"bad size\"}");
     int received = 0;
@@ -249,6 +257,9 @@ static esp_err_t handler_muse_post(httpd_req_t *req) {
     std::memset(body, 0, sizeof(body));
     if (err == ESP_OK) return send_muse_config(req);
     return send_json(req, 400, err == ESP_ERR_INVALID_STATE ? "{\"error\":\"muse_active\"}" : "{\"error\":\"muse_config\"}");
+#else
+    return send_json(req, 400, "{\"error\":\"muse_disabled\"}");
+#endif
 }
 
 static esp_err_t handler_avatar_get(httpd_req_t *req) {

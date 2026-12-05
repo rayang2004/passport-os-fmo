@@ -1,0 +1,9 @@
+menu "Passport Perch Plugin"
+    config PASSPORT_PLUGIN_PERCH
+        bool "Enable Perch bird-call synthesizer plugin (v1.0)"
+        default y
+        help
+            Build and register the Perch offline bird-call synthesizer plugin
+            (2,423 species, 16 kHz fixed-point harmonic/FM + formant synth,
+            chorus/solo scheduler, and 240x320 LVGL UI).
+endmenu

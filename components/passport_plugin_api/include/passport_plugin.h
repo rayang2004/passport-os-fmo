@@ -52,6 +52,7 @@ typedef struct {
     // Wake a blanked panel for a visual top-layer notice (caller must hold LVGL lock).
     bool (*wake_for_notice)(void);
     bool (*screen_is_on)(void);
+    void (*power_off)(const char *message);
 
     // Settings & clock
     uint8_t (*get_volume)(void);
@@ -75,6 +76,14 @@ typedef struct {
     // yields audio_workspace + ES8311; end_breakin restores suspended media.
     bool (*audio_focus_begin_breakin)(uint32_t timeout_ms);
     void (*audio_focus_end_breakin)(void);
+
+    // Optional voice/alarm handover for the Perch soundscape plugin.
+    // Returns true once when a fresh Soundscape intent is pending.
+    bool (*take_soundscape_intent)(uint8_t *scene_out, bool *birds_out, uint16_t *stop_minutes_out);
+
+    // Active system theme palette (ui_color_role_t 0..12) and vertical bg gradient.
+    uint32_t (*theme_color)(uint8_t role);
+    uint32_t (*theme_bg_grad)(void);
 } passport_plugin_host_t;
 
 typedef struct {

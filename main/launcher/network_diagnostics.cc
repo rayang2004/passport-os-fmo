@@ -1,7 +1,10 @@
 #include "launcher/network_diagnostics.h"
 #include "launcher/app_registry.h"
 #include "wifi_manager.h"
+#include "sdkconfig.h"
+#if defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE
 #include "passport_muse.h"
+#endif
 #include "apps/voice/time_sync.h"
 #include "apps/home/home_weather.h"
 #include "bsp_battery.h"
@@ -23,9 +26,13 @@ void refresh() {
     const auto ssid = passport::ssid_display(wifi.GetSsid(), &buddy_font_16);
     ui_pixel_label_set_text(s_ssid, wifi.IsConnected() ? ssid.c_str() : "未连接无线网络");
     const char *internet[] = {"未连接", "正在检查", "可以上网", "需网页登录", "无法上网"};
-    char proxy[32], age[32] = "暂无天气", synced[24] = "未校时";
+    char proxy[32] = "--", age[32] = "暂无天气", synced[24] = "未校时";
     uint16_t port = 0;
+#if defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE
     const int route = passport_muse_proxy_route_info(proxy, sizeof(proxy), &port);
+#else
+    const int route = 0;
+#endif
     const time_t last = time_sync_last_epoch() + time_sync_tz_offset_sec();
     if (time_sync_valid()) {
         struct tm tm{}; gmtime_r(&last, &tm);
