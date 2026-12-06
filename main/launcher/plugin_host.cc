@@ -50,10 +50,12 @@ bool host_take_soundscape_intent(uint8_t *scene_out, bool *birds_out, uint16_t *
     if (!passport_plugin_find_by_alias("perch", &plugin_id) || plugin_id < 0) return false;
     const auto intent = voice_intent::take(static_cast<passport_app_id_t>(plugin_id));
     if (intent.source != voice_intent::Source::Soundscape) return false;
-    uint8_t scene = 0;
-    if (!std::strcmp(intent.name, "stream")) scene = 1;
-    else if (!std::strcmp(intent.name, "rain")) scene = 2;
-    else if (!std::strcmp(intent.name, "birds")) scene = 3;
+    uint8_t scene = 0;  // 0:rain, 1:ocean, 2:wind/forest, 3:stream, 4:birds, 5:fire
+    if (!std::strcmp(intent.name, "ocean")) scene = 1;
+    else if (!std::strcmp(intent.name, "wind") || !std::strcmp(intent.name, "forest")) scene = 2;
+    else if (!std::strcmp(intent.name, "stream")) scene = 3;
+    else if (!std::strcmp(intent.name, "birds")) scene = 4;
+    else if (!std::strcmp(intent.name, "fire")) scene = 5;
     if (scene_out) *scene_out = scene;
     if (birds_out) *birds_out = intent.soundscape_birds;
     if (stop_minutes_out) *stop_minutes_out = intent.stop_minutes;

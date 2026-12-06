@@ -11,12 +11,18 @@ int opus_decoder_init(OpusDecoder *state, int32_t sample_rate, int channels);
 int opus_decode(OpusDecoder *state, const unsigned char *data, int32_t len,
                 int16_t *pcm, int frame_size, int decode_fec);
 
+extern const uint8_t _binary_forest_rain_pamb_start[];
+extern const uint8_t _binary_forest_rain_pamb_end[];
+extern const uint8_t _binary_ocean_waves_pamb_start[];
+extern const uint8_t _binary_ocean_waves_pamb_end[];
 extern const uint8_t _binary_forest_wind_pamb_start[];
 extern const uint8_t _binary_forest_wind_pamb_end[];
 extern const uint8_t _binary_mountain_stream_pamb_start[];
 extern const uint8_t _binary_mountain_stream_pamb_end[];
-extern const uint8_t _binary_forest_rain_pamb_start[];
-extern const uint8_t _binary_forest_rain_pamb_end[];
+extern const uint8_t _binary_birdsong_chorus_pamb_start[];
+extern const uint8_t _binary_birdsong_chorus_pamb_end[];
+extern const uint8_t _binary_fireplace_crackling_pamb_start[];
+extern const uint8_t _binary_fireplace_crackling_pamb_end[];
 }
 #endif
 
@@ -44,17 +50,29 @@ perch_ambient_bed_t s_bed = PERCH_BED_NONE;
 
 bool get_bed_blob(perch_ambient_bed_t bed, const uint8_t *&start, size_t &len) {
     switch (bed) {
-        case PERCH_BED_FOREST_WIND:
+        case PERCH_BED_RAIN:
+            start = _binary_forest_rain_pamb_start;
+            len = static_cast<size_t>(_binary_forest_rain_pamb_end - _binary_forest_rain_pamb_start);
+            return true;
+        case PERCH_BED_OCEAN:
+            start = _binary_ocean_waves_pamb_start;
+            len = static_cast<size_t>(_binary_ocean_waves_pamb_end - _binary_ocean_waves_pamb_start);
+            return true;
+        case PERCH_BED_WIND:
             start = _binary_forest_wind_pamb_start;
             len = static_cast<size_t>(_binary_forest_wind_pamb_end - _binary_forest_wind_pamb_start);
             return true;
-        case PERCH_BED_MOUNTAIN_STREAM:
+        case PERCH_BED_STREAM:
             start = _binary_mountain_stream_pamb_start;
             len = static_cast<size_t>(_binary_mountain_stream_pamb_end - _binary_mountain_stream_pamb_start);
             return true;
-        case PERCH_BED_FOREST_RAIN:
-            start = _binary_forest_rain_pamb_start;
-            len = static_cast<size_t>(_binary_forest_rain_pamb_end - _binary_forest_rain_pamb_start);
+        case PERCH_BED_BIRDS:
+            start = _binary_birdsong_chorus_pamb_start;
+            len = static_cast<size_t>(_binary_birdsong_chorus_pamb_end - _binary_birdsong_chorus_pamb_start);
+            return true;
+        case PERCH_BED_FIRE:
+            start = _binary_fireplace_crackling_pamb_start;
+            len = static_cast<size_t>(_binary_fireplace_crackling_pamb_end - _binary_fireplace_crackling_pamb_start);
             return true;
         default:
             start = nullptr;
@@ -179,18 +197,24 @@ bool perch_ambient_decode_frame(int16_t out[PERCH_AMBIENT_FRAME_SAMPLES]) {
 
 const char *perch_ambient_name_zh(perch_ambient_bed_t bed) {
     switch (bed) {
-        case PERCH_BED_FOREST_WIND: return "清晨森林";
-        case PERCH_BED_MOUNTAIN_STREAM: return "山涧溪流";
-        case PERCH_BED_FOREST_RAIN: return "林间细雨";
+        case PERCH_BED_RAIN: return "月夜细雨";
+        case PERCH_BED_OCEAN: return "月夜海浪";
+        case PERCH_BED_WIND: return "松林晚风";
+        case PERCH_BED_STREAM: return "山涧溪流";
+        case PERCH_BED_BIRDS: return "林间鸟鸣";
+        case PERCH_BED_FIRE: return "壁炉暖火";
         default: return "";
     }
 }
 
 const char *perch_ambient_name_en(perch_ambient_bed_t bed) {
     switch (bed) {
-        case PERCH_BED_FOREST_WIND: return "Forest Wind · Opus";
-        case PERCH_BED_MOUNTAIN_STREAM: return "Mountain Stream · Opus";
-        case PERCH_BED_FOREST_RAIN: return "Forest Rain · Opus";
+        case PERCH_BED_RAIN: return "Moonlit Rain · Opus";
+        case PERCH_BED_OCEAN: return "Moonlit Ocean · Opus";
+        case PERCH_BED_WIND: return "Pine Wind · Opus";
+        case PERCH_BED_STREAM: return "Night Stream · Opus";
+        case PERCH_BED_BIRDS: return "Forest Birds · Opus";
+        case PERCH_BED_FIRE: return "Cozy Hearth · Opus";
         default: return "";
     }
 }

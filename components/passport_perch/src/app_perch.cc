@@ -15,13 +15,28 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lvgl.h"
+#include "lvgl_private.h"
 #include "nvs.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 
-extern "C" const lv_font_t perch_font_16_extra;
+extern "C" {
+extern const lv_font_t perch_font_16_extra;
+extern const uint8_t _binary_scene_rain_pi8_start[];
+extern const uint8_t _binary_scene_rain_pi8_end[];
+extern const uint8_t _binary_scene_ocean_pi8_start[];
+extern const uint8_t _binary_scene_ocean_pi8_end[];
+extern const uint8_t _binary_scene_wind_pi8_start[];
+extern const uint8_t _binary_scene_wind_pi8_end[];
+extern const uint8_t _binary_scene_stream_pi8_start[];
+extern const uint8_t _binary_scene_stream_pi8_end[];
+extern const uint8_t _binary_scene_birds_pi8_start[];
+extern const uint8_t _binary_scene_birds_pi8_end[];
+extern const uint8_t _binary_scene_fire_pi8_start[];
+extern const uint8_t _binary_scene_fire_pi8_end[];
+}
 
 namespace {
 
@@ -32,17 +47,21 @@ constexpr int kAudioBlockSamples = PERCH_AMBIENT_FRAME_SAMPLES;  // 480 == 20 ms
 constexpr int kMeterBars = 12;
 constexpr uint32_t kCodecIdleDeinitMs = 3000;
 constexpr uint32_t kSleepFadeMs = 30000;  // 30s smooth perceptual fade-out for sleep aid
+constexpr int kArtW = 240;
+constexpr int kArtH = 168;
+constexpr int kArtDispY = 28;
+constexpr int kPi8StripRows = 4;
+constexpr uint32_t kNightBgHex = 0x090F1E;  // Matches top/bottom fade of all 6 moonlit artworks
 
-// Two independent browsing views so 2,423 single birds never bury the 4 core scenes:
-//   View 0 (Soundscape): 4 items -> 0:清晨森林, 1:山涧溪流, 2:林间细雨, 3:群鸟合唱
+// Two independent browsing views:
+//   View 0 (Soundscape): 6 real ambient scenes -> 0:月夜细雨, 1:月夜海浪, 2:松林晚风, 3:山涧溪流, 4:林间鸟鸣, 5:壁炉暖火
 //   View 1 (Catalog):    2423 single species (0..2422)
-constexpr int kSoundscapeCount = PERCH_BED_COUNT + 1;  // 4
-constexpr int kSoundscapeAllBirds = PERCH_BED_COUNT;   // 3
+constexpr int kSoundscapeCount = PERCH_BED_COUNT;  // 6
 
-// Per-bed mix gain in Q8 (out of 256):
-//   All three dense -18 LUFS ambient beds are kept gentle so birds stay clear in mix mode.
-constexpr int32_t kBedMixGainQ8[PERCH_BED_COUNT] = {84, 96, 92};
-constexpr int32_t kBedSoloGainQ8[PERCH_BED_COUNT] = {124, 128, 122};
+// Per-bed mix/solo gain in Q8 (out of 256):
+//   [0:Rain, 1:Ocean, 2:Wind, 3:Stream, 4:Birds, 5:Fire]
+constexpr int32_t kBedMixGainQ8[PERCH_BED_COUNT]  = {92, 88, 84, 96, 104, 96};
+constexpr int32_t kBedSoloGainQ8[PERCH_BED_COUNT] = {124, 124, 124, 128, 132, 132};
 
 constexpr uint8_t kSleepPresetsMin[] = {0, 15, 30, 45, 60};
 constexpr int kSleepPresetCount = static_cast<int>(sizeof(kSleepPresetsMin));
@@ -82,6 +101,7 @@ std::atomic<int> s_menu_sel{0};
 
 // UI objects (owned by LVGL lock)
 lv_obj_t *s_screen = nullptr;
+lv_obj_t *s_art_img = nullptr;
 lv_obj_t *s_lbl_title = nullptr;
 lv_obj_t *s_lbl_idx = nullptr;
 lv_obj_t *s_lbl_mode = nullptr;
@@ -95,6 +115,150 @@ lv_obj_t *s_menu_rows[kMenuItems] = {};
 lv_obj_t *s_menu_labels[kMenuItems] = {};
 lv_timer_t *s_ui_timer = nullptr;
 lv_font_t s_perch_font{};
+lv_image_dsc_t s_art_dsc[PERCH_BED_COUNT]{};
+bool s_art_inited = false;
+int s_shown_art_idx = -1;
+
+// Zero-copy 256-color RGB565 palette strip decoder ("PI8\0"):
+//   1:1 native 240x168 pixels, zero scaling blur, ~5 ms full draw, 1.9 KB transient RAM.
+struct Pi8DecoderState {
+    uint16_t w;
+    uint16_t h;
+    const uint16_t *pal;
+    const uint8_t *px;
+    lv_draw_buf_t draw_buf;
+    alignas(4) uint16_t strip[kArtW * kPi8StripRows];
+};
+
+bool pi8_parse(const lv_image_dsc_t *img, uint16_t &w, uint16_t &h,
+               const uint16_t *&pal, const uint8_t *&px) {
+    if (!img || !img->data || img->data_size < 520u) return false;
+    const uint8_t *d = img->data;
+    if (d[0] != 'P' || d[1] != 'I' || d[2] != '8' || d[3] != 0) return false;
+    w = static_cast<uint16_t>(d[4] | (d[5] << 8));
+    h = static_cast<uint16_t>(d[6] | (d[7] << 8));
+    if (w == 0 || w > kArtW || h == 0) return false;
+    if (img->data_size < 520u + static_cast<size_t>(w) * h) return false;
+    pal = reinterpret_cast<const uint16_t *>(d + 8);
+    px = d + 520;
+    return true;
+}
+
+lv_result_t pi8_info_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc, lv_image_header_t *header) {
+    if (dsc->src_type != LV_IMAGE_SRC_VARIABLE) return LV_RESULT_INVALID;
+    uint16_t w = 0, h = 0;
+    const uint16_t *pal = nullptr;
+    const uint8_t *px = nullptr;
+    if (!pi8_parse(static_cast<const lv_image_dsc_t *>(dsc->src), w, h, pal, px)) {
+        return LV_RESULT_INVALID;
+    }
+    header->cf = LV_COLOR_FORMAT_RGB565;
+    header->w = w;
+    header->h = h;
+    header->stride = w * 2;
+    return LV_RESULT_OK;
+}
+
+lv_result_t pi8_open_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc) {
+    if (dsc->src_type != LV_IMAGE_SRC_VARIABLE) return LV_RESULT_INVALID;
+    uint16_t w = 0, h = 0;
+    const uint16_t *pal = nullptr;
+    const uint8_t *px = nullptr;
+    if (!pi8_parse(static_cast<const lv_image_dsc_t *>(dsc->src), w, h, pal, px)) {
+        return LV_RESULT_INVALID;
+    }
+    auto *st = static_cast<Pi8DecoderState *>(lv_malloc_zeroed(sizeof(Pi8DecoderState)));
+    if (!st) return LV_RESULT_INVALID;
+    st->w = w;
+    st->h = h;
+    st->pal = pal;
+    st->px = px;
+    dsc->user_data = st;
+    dsc->decoded = nullptr;
+    return LV_RESULT_OK;
+}
+
+lv_result_t pi8_get_area_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc,
+                            const lv_area_t *full_area, lv_area_t *decoded_area) {
+    auto *st = static_cast<Pi8DecoderState *>(dsc->user_data);
+    if (!st) return LV_RESULT_INVALID;
+
+    int32_t y_start = (decoded_area->y1 == LV_COORD_MIN)
+                          ? (full_area ? full_area->y1 : 0)
+                          : (decoded_area->y2 + 1);
+    int32_t y_limit = full_area ? (full_area->y2 + 1) : static_cast<int32_t>(st->h);
+    if (y_start < 0) y_start = 0;
+    if (y_limit > static_cast<int32_t>(st->h)) y_limit = static_cast<int32_t>(st->h);
+    if (y_start >= y_limit) return LV_RESULT_INVALID;
+
+    int32_t rows = y_limit - y_start;
+    if (rows > kPi8StripRows) rows = kPi8StripRows;
+
+    const uint16_t *pal = st->pal;
+    const int32_t w = st->w;
+    for (int32_t r = 0; r < rows; ++r) {
+        const uint8_t *src = st->px + (y_start + r) * w;
+        uint16_t *dst = st->strip + r * w;
+        for (int32_t x = 0; x < w; ++x) {
+            dst[x] = pal[src[x]];
+        }
+    }
+
+    decoded_area->x1 = 0;
+    decoded_area->x2 = w - 1;
+    decoded_area->y1 = y_start;
+    decoded_area->y2 = y_start + rows - 1;
+
+    st->draw_buf.header.magic = LV_IMAGE_HEADER_MAGIC;
+    st->draw_buf.header.cf = LV_COLOR_FORMAT_RGB565;
+    st->draw_buf.header.flags = 0;
+    st->draw_buf.header.w = static_cast<uint32_t>(w);
+    st->draw_buf.header.h = static_cast<uint32_t>(rows);
+    st->draw_buf.header.stride = static_cast<uint32_t>(w * 2);
+    st->draw_buf.data = reinterpret_cast<uint8_t *>(st->strip);
+    st->draw_buf.data_size = static_cast<uint32_t>(w * rows * 2);
+    dsc->decoded = &st->draw_buf;
+    return LV_RESULT_OK;
+}
+
+void pi8_close_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc) {
+    if (dsc->user_data) {
+        lv_free(dsc->user_data);
+        dsc->user_data = nullptr;
+    }
+    dsc->decoded = nullptr;
+}
+
+void init_art_descriptors() {
+    if (s_art_inited) return;
+    lv_image_decoder_t *dec = lv_image_decoder_create();
+    lv_image_decoder_set_info_cb(dec, pi8_info_cb);
+    lv_image_decoder_set_open_cb(dec, pi8_open_cb);
+    lv_image_decoder_set_get_area_cb(dec, pi8_get_area_cb);
+    lv_image_decoder_set_close_cb(dec, pi8_close_cb);
+
+    struct Blob { const uint8_t *start; const uint8_t *end; };
+    const Blob blobs[PERCH_BED_COUNT] = {
+        {_binary_scene_rain_pi8_start,   _binary_scene_rain_pi8_end},
+        {_binary_scene_ocean_pi8_start,  _binary_scene_ocean_pi8_end},
+        {_binary_scene_wind_pi8_start,   _binary_scene_wind_pi8_end},
+        {_binary_scene_stream_pi8_start, _binary_scene_stream_pi8_end},
+        {_binary_scene_birds_pi8_start,  _binary_scene_birds_pi8_end},
+        {_binary_scene_fire_pi8_start,   _binary_scene_fire_pi8_end},
+    };
+    for (int i = 0; i < PERCH_BED_COUNT; ++i) {
+        s_art_dsc[i] = {};
+        s_art_dsc[i].header.magic = LV_IMAGE_HEADER_MAGIC;
+        s_art_dsc[i].header.cf = LV_COLOR_FORMAT_RAW;
+        s_art_dsc[i].header.flags = 0;
+        s_art_dsc[i].header.w = kArtW;
+        s_art_dsc[i].header.h = kArtH;
+        s_art_dsc[i].header.stride = kArtW * 2;
+        s_art_dsc[i].data_size = static_cast<uint32_t>(blobs[i].end - blobs[i].start);
+        s_art_dsc[i].data = blobs[i].start;
+    }
+    s_art_inited = true;
+}
 
 const lv_font_t *perch_font(const passport_plugin_host_t *host) {
     if (!host || !host->font_16) return &perch_font_16_extra;
@@ -151,7 +315,7 @@ void nvs_load_state(bool &in_cat, int &sc_idx, int &cat_idx, perch_chorus_mode_t
     sc_idx = 0;
     cat_idx = 0;
     mode = PERCH_MODE_CHORUS;
-    amb_st = AMB_MIX;
+    amb_st = AMB_BED_ONLY;
     nvs_handle_t h = 0;
     if (nvs_open("perch", NVS_READONLY, &h) != ESP_OK) return;
     uint8_t ic = 0, m = 0, a = 0;
@@ -242,7 +406,7 @@ void update_menu_locked() {
                  static_cast<unsigned>(rem_s % 60u));
     }
 
-    const char *item2 = in_cat ? "返回自然声景 (4景)" : "单鸟图鉴 (2423种)";
+    const char *item2 = in_cat ? "返回自然声景 (6景)" : "单鸟图鉴 (2423种)";
     const char *item3 = "返回播放";
 
     const char *texts[kMenuItems] = {item0, item1, item2, item3};
@@ -296,20 +460,31 @@ void update_labels_locked() {
     }
     host->pixel_label_set_text(s_lbl_idx, buf);
 
+    // Update dedicated moonlit-night artwork only when scene changes
+    const int art_idx = (!in_cat && sc >= 0 && sc < PERCH_BED_COUNT) ? sc : static_cast<int>(PERCH_BED_BIRDS);
+    if (s_art_img && art_idx != s_shown_art_idx) {
+        init_art_descriptors();
+        lv_image_set_src(s_art_img, &s_art_dsc[art_idx]);
+        s_shown_art_idx = art_idx;
+    }
+
     const char *mode_txt = "暂停";
     uint32_t mode_col = c_dim;
     if (!paused) {
         if (is_amb) {
+            static constexpr const char *kMixTags[PERCH_BED_COUNT] = {
+                "雨+鸟", "浪+鸟", "风+鸟", "水+鸟", "鸟+合", "火+鸟"
+            };
+            static constexpr const char *kSoloTags[PERCH_BED_COUNT] = {
+                "纯雨声", "纯海浪", "纯风声", "纯水声", "纯鸟鸣", "纯炉火"
+            };
             if (amb_st == AMB_MIX) {
-                mode_txt = (sc == 0) ? "风+鸟" : (sc == 1 ? "水+鸟" : "雨+鸟");
+                mode_txt = kMixTags[sc];
                 mode_col = c_acc;
             } else {
-                mode_txt = (sc == 0) ? "纯风声" : (sc == 1 ? "纯水声" : "纯雨声");
+                mode_txt = kSoloTags[sc];
                 mode_col = c_sec;
             }
-        } else if (!in_cat) {
-            mode_txt = "群鸟";
-            mode_col = c_acc;
         } else if (perch_chorus_mode() == PERCH_MODE_SOLO) {
             mode_txt = "独奏";
             mode_col = c_wrn;
@@ -324,10 +499,10 @@ void update_labels_locked() {
     if (is_amb) {
         auto bed = static_cast<perch_ambient_bed_t>(sc);
         host->pixel_label_set_text(s_lbl_zh, perch_ambient_name_zh(bed));
-        host->pixel_label_set_text(s_lbl_en, perch_ambient_name_en(bed));
+        if (s_lbl_en) host->pixel_label_set_text(s_lbl_en, perch_ambient_name_en(bed));
     } else {
         host->pixel_label_set_text(s_lbl_zh, perch_chorus_label_zh());
-        host->pixel_label_set_text(s_lbl_en, perch_chorus_label_en());
+        if (s_lbl_en) host->pixel_label_set_text(s_lbl_en, perch_chorus_label_en());
     }
 
     uint32_t vol_until = s_vol_toast_until.load();
@@ -358,8 +533,8 @@ void update_labels_locked() {
 
     host->pixel_label_set_text(
         s_lbl_hint,
-        in_cat ? "上下切鸟 · 长按音量 · 确定菜单(可回声景)"
-               : "上下切4景 · 长按音量 · 确定菜单/定时");
+        in_cat ? "上下切鸟 · 长按音量 · 确定菜单"
+               : "上下切6景 · 长按音量 · 确定菜单");
 
     update_menu_locked();
     s_shown_last_species = perch_chorus_last_species();
@@ -380,8 +555,7 @@ void ui_timer_cb(lv_timer_t *) {
     bool toast_expired = (vol_until != 0 && static_cast<int32_t>(t - vol_until) >= 0);
     if (toast_expired) s_vol_toast_until.store(0);
 
-    bool tracks_last_bird = !s_in_catalog.load() &&
-                            (s_soundscape_idx.load() == kSoundscapeAllBirds || s_amb_state.load() == AMB_MIX);
+    bool tracks_last_bird = !s_in_catalog.load() && (s_amb_state.load() == AMB_MIX);
     if (s_ui_dirty.exchange(false) || toast_expired ||
         s_shown_paused != paused ||
         s_shown_sleep_sec != rem_s ||
@@ -421,7 +595,7 @@ void ui_timer_cb(lv_timer_t *) {
         }
     }
 
-    constexpr int kMaxBarH = 52;
+    constexpr int kMaxBarH = 30;
     for (int i = 0; i < kMeterBars; ++i) {
         uint8_t cur = s_bar_levels[i];
         cur = (target[i] > cur) ? target[i] : static_cast<uint8_t>((static_cast<uint16_t>(cur) * 195u) >> 8);
@@ -438,10 +612,9 @@ void build_ui_locked() {
     const passport_plugin_host_t *host = passport_plugin_host();
     if (!host) return;
 
-    const uint32_t c_bg = th_col(host, TR_BG, 0x0B1410);
-    const uint32_t c_grad = (host->theme_bg_grad) ? host->theme_bg_grad() : c_bg;
-    const uint32_t c_surf = th_col(host, TR_SURFACE, 0x12221B);
-    const uint32_t c_bdr = th_col(host, TR_BORDER, 0x224637);
+    const uint32_t c_bg = kNightBgHex;
+    const uint32_t c_surf = 0x111C33;
+    const uint32_t c_bdr = 0x22385C;
     const uint32_t c_txt = th_col(host, TR_TEXT, 0xF8FAFC);
     const uint32_t c_dim = th_col(host, TR_TEXT_DIM, 0x94A3B8);
     const uint32_t c_acc = th_col(host, TR_ACCENT, 0x34D399);
@@ -450,68 +623,52 @@ void build_ui_locked() {
     const uint32_t c_ter = th_col(host, TR_TERTIARY, 0xA78BFA);
     const uint32_t c_wrn = th_col(host, TR_WARNING, 0xFBBF24);
 
+    init_art_descriptors();
+    s_shown_art_idx = -1;
+
     s_screen = lv_obj_create(nullptr);
     lv_obj_set_style_bg_color(s_screen, lv_color_hex(c_bg), 0);
-    if (c_grad != c_bg) {
-        lv_obj_set_style_bg_grad_color(s_screen, lv_color_hex(c_grad), 0);
-        lv_obj_set_style_bg_grad_dir(s_screen, LV_GRAD_DIR_VER, 0);
-    }
     lv_obj_set_style_bg_opa(s_screen, LV_OPA_COVER, 0);
     lv_obj_remove_flag(s_screen, LV_OBJ_FLAG_SCROLLABLE);
 
+    // Native 1:1 240x168 256-color RGB565 palette artwork (zero scaling blur, ~5 ms draw)
+    s_art_img = lv_image_create(s_screen);
+    lv_obj_set_pos(s_art_img, 0, kArtDispY);
+    lv_obj_set_size(s_art_img, kArtW, kArtH);
+
+    // Top header sits cleanly in y=0..26 above artwork so timer ticks never touch the image
     s_lbl_title = host->pixel_label(s_screen, "自然声景", host->font_16, c_acc);
-    lv_obj_set_pos(s_lbl_title, 12, 10);
+    lv_obj_set_pos(s_lbl_title, 12, 6);
 
-    s_lbl_idx = host->pixel_label(s_screen, "1 / 4", host->font_16, c_dim);
-    lv_obj_align(s_lbl_idx, LV_ALIGN_TOP_RIGHT, -12, 10);
+    s_lbl_idx = host->pixel_label(s_screen, "1 / 6", host->font_16, c_txt);
+    lv_obj_align(s_lbl_idx, LV_ALIGN_TOP_RIGHT, -12, 6);
 
-    lv_obj_t *line = lv_obj_create(s_screen);
-    lv_obj_set_size(line, 216, 1);
-    lv_obj_set_pos(line, 12, 34);
-    lv_obj_set_style_bg_color(line, lv_color_hex(c_bdr), 0);
-    lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(line, 0, 0);
-    lv_obj_set_style_pad_all(line, 0, 0);
-
-    lv_obj_t *card = lv_obj_create(s_screen);
-    lv_obj_set_size(card, 216, 124);
-    lv_obj_set_pos(card, 12, 44);
-    lv_obj_set_style_bg_color(card, lv_color_hex(c_surf), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(c_acc), 0);
-    lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_style_radius(card, 8, 0);
-    lv_obj_set_style_pad_all(card, 10, 0);
-    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-
-    s_lbl_mode = host->pixel_label(card, "风+鸟", host->font_16, c_acc);
-    lv_obj_align(s_lbl_mode, LV_ALIGN_TOP_RIGHT, 0, 0);
-
+    // Solid midnight HUD below artwork
     const lv_font_t *f16 = perch_font(host);
-    s_lbl_zh = host->pixel_label(card, "清晨森林", f16, c_txt);
-    lv_obj_set_width(s_lbl_zh, 144);
+    s_lbl_zh = host->pixel_label(s_screen, "月夜细雨", f16, c_txt);
+    lv_obj_set_width(s_lbl_zh, 148);
     lv_label_set_long_mode(s_lbl_zh, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(s_lbl_zh, 0, 4);
+    lv_obj_set_pos(s_lbl_zh, 14, 200);
 
-    s_lbl_en = host->pixel_label(card, "Forest Wind · Opus", f16, c_sec);
-    lv_obj_set_width(s_lbl_en, 194);
-    lv_label_set_long_mode(s_lbl_en, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(s_lbl_en, 0, 38);
+    s_lbl_mode = host->pixel_label(s_screen, "纯雨声", host->font_16, c_sec);
+    lv_obj_align(s_lbl_mode, LV_ALIGN_TOP_RIGHT, -14, 200);
 
-    s_lbl_now = host->pixel_label(card, "自然声景播放中...", f16, c_dim);
-    lv_obj_set_width(s_lbl_now, 194);
+    s_lbl_en = nullptr;
+
+    s_lbl_now = host->pixel_label(s_screen, "24kHz Opus 助眠自然音床", f16, c_dim);
+    lv_obj_set_width(s_lbl_now, 212);
     lv_label_set_long_mode(s_lbl_now, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(s_lbl_now, 0, 74);
+    lv_obj_set_pos(s_lbl_now, 14, 222);
 
     lv_obj_t *viz = lv_obj_create(s_screen);
-    lv_obj_set_size(viz, 216, 68);
-    lv_obj_set_pos(viz, 12, 180);
+    lv_obj_set_size(viz, 216, 44);
+    lv_obj_set_pos(viz, 12, 245);
     lv_obj_set_style_bg_color(viz, lv_color_hex(c_surf), 0);
     lv_obj_set_style_bg_opa(viz, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(viz, lv_color_hex(c_sec), 0);
+    lv_obj_set_style_border_color(viz, lv_color_hex(c_bdr), 0);
     lv_obj_set_style_border_width(viz, 1, 0);
     lv_obj_set_style_radius(viz, 8, 0);
-    lv_obj_set_style_pad_all(viz, 8, 0);
+    lv_obj_set_style_pad_all(viz, 6, 0);
     lv_obj_remove_flag(viz, LV_OBJ_FLAG_SCROLLABLE);
 
     const uint32_t bar_colors[kMeterBars] = {
@@ -523,7 +680,7 @@ void build_ui_locked() {
     for (int i = 0; i < kMeterBars; ++i) {
         lv_obj_t *bar = lv_obj_create(viz);
         lv_obj_set_size(bar, 11, 4);
-        lv_obj_set_pos(bar, 4 + i * 16, 48);
+        lv_obj_set_pos(bar, 6 + i * 16, 26);
         lv_obj_set_style_bg_color(bar, lv_color_hex(bar_colors[i]), 0);
         lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(bar, 0, 0);
@@ -532,10 +689,11 @@ void build_ui_locked() {
         s_bars[i] = bar;
     }
 
-    s_lbl_hint = host->pixel_label(s_screen, "", host->font_16, c_dim);
+    s_lbl_hint = host->pixel_label(s_screen, "上下切6景 · 长按音量 · 确定菜单", host->font_16, c_dim);
     lv_obj_set_width(s_lbl_hint, 216);
-    lv_label_set_long_mode(s_lbl_hint, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(s_lbl_hint, 12, 260);
+    lv_obj_set_style_text_align(s_lbl_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(s_lbl_hint, LV_LABEL_LONG_DOT);
+    lv_obj_set_pos(s_lbl_hint, 12, 294);
 
     // Overlay menu (hidden by default)
     s_menu_box = lv_obj_create(s_screen);
@@ -920,6 +1078,8 @@ void perch_stop(void) {
             s_ui_timer = nullptr;
         }
         s_screen = nullptr;
+        s_art_img = nullptr;
+        s_shown_art_idx = -1;
         s_lbl_title = s_lbl_idx = s_lbl_mode = s_lbl_zh = s_lbl_en = s_lbl_now = s_lbl_hint = nullptr;
         s_menu_box = nullptr;
         for (int i = 0; i < kMenuItems; ++i) {

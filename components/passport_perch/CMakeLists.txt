@@ -11,9 +11,18 @@ if(CONFIG_PASSPORT_PLUGIN_PERCH)
         "src/app_perch.cc"
     )
     set(PERCH_EMBED_FILES
+        "assets/forest_rain.pamb"
+        "assets/ocean_waves.pamb"
         "assets/forest_wind.pamb"
         "assets/mountain_stream.pamb"
-        "assets/forest_rain.pamb"
+        "assets/birdsong_chorus.pamb"
+        "assets/fireplace_crackling.pamb"
+        "assets/scene_rain.pi8"
+        "assets/scene_ocean.pi8"
+        "assets/scene_wind.pi8"
+        "assets/scene_stream.pi8"
+        "assets/scene_birds.pi8"
+        "assets/scene_fire.pi8"
     )
 endif()
 

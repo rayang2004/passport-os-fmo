@@ -15,10 +15,13 @@ extern "C" {
 
 typedef enum {
     PERCH_BED_NONE = -1,
-    PERCH_BED_FOREST_WIND = 0,
-    PERCH_BED_MOUNTAIN_STREAM = 1,
-    PERCH_BED_FOREST_RAIN = 2,
-    PERCH_BED_COUNT = 3,
+    PERCH_BED_RAIN = 0,
+    PERCH_BED_OCEAN = 1,
+    PERCH_BED_WIND = 2,
+    PERCH_BED_STREAM = 3,
+    PERCH_BED_BIRDS = 4,
+    PERCH_BED_FIRE = 5,
+    PERCH_BED_COUNT = 6,
 } perch_ambient_bed_t;
 
 // Initialize Opus decoder inside caller-supplied aligned buffer (`storage`, `storage_bytes`).

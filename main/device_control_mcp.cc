@@ -29,7 +29,7 @@ R"({"name":"self.radio.play","description":"Play live internet radio for a Chine
 R"({"name":"self.podcast.play","description":"Play a podcast on this device. Use for podcast requests instead of music or radio tools. source=search and query=the show name for 播放声动早咖啡; hot for 播一个热门播客; recommended for 播个推荐播客 or 想听播客. latest=true only when the user asks for the latest episode. stop_after_minutes pauses playback later, e.g. 半小时后停 = 30. The device searches and plays after exiting Xiaozhi. Say you will look for it, without promising playback, a particular result or an episode title before the app resolves it.","inputSchema":{"type":"object","properties":{"source":{"type":"string","enum":["search","hot","recommended"]},"query":{"type":"string","maxLength":20},"latest":{"type":"boolean"},"stop_after_minutes":{"type":"integer","minimum":1,"maximum":180}},"required":["source"],"additionalProperties":false}})",
 R"({"name":"self.audiobook.play","description":"Play an audiobook (听书/有声书/有声小说/评书) in this device's 听书 app. Use for audiobook or storytelling requests instead of podcast, music or radio tools. source=search and query=the book title for 听书三体 or 播放有声书盗墓笔记; resume for 继续听书; hot for 听一本热门有声书 or 推荐有声书. stop_after_minutes stops playback and powers off later, e.g. 半小时后停 = 30. The device searches or resumes after exiting Xiaozhi; do not promise a particular book or chapter before the app resolves it.","inputSchema":{"type":"object","properties":{"source":{"type":"string","enum":["search","resume","hot"]},"query":{"type":"string","maxLength":20},"stop_after_minutes":{"type":"integer","minimum":1,"maximum":180}},"required":["source"],"additionalProperties":false}})",
 R"({"name":"self.audiobook.shelf","description":"List up to 5 books saved on this device's audiobook shelf (听书书架) with current chapter and track count while staying in this conversation. Call before answering what is on the shelf or picking a book to resume via self.audiobook.play (source=search, query=title).","inputSchema":{"type":"object","properties":{},"additionalProperties":false}})",
-R"({"name":"self.soundscape.play","description":"Play offline nature soundscapes / white noise / birdsong (自然声景/助眠白噪音) on THIS device. scene: forest=清晨森林(风声), stream=山涧溪流(水声), rain=林间细雨(雨声), birds=群鸟合唱. birds: true (default) layers live birdsong on top of forest/stream/rain; false plays pure wind/water/rain bed without birds. stop_after_minutes fades out over the last 30s and powers off the device after 1..180 minutes, e.g. 订30分钟自然声景 = 30. Exits this Xiaozhi conversation after the reply.","inputSchema":{"type":"object","properties":{"scene":{"type":"string","enum":["forest","stream","rain","birds"]},"birds":{"type":"boolean"},"stop_after_minutes":{"type":"integer","minimum":1,"maximum":180}},"additionalProperties":false}})"
+R"({"name":"self.soundscape.play","description":"Play offline nature soundscapes / white noise (自然声景/助眠白噪音) on THIS device. scene: rain=月夜细雨(下雨声), ocean=月夜海浪(海浪), wind=松林晚风(林风, alias forest), stream=山涧溪流(溪流), birds=林间鸟鸣(鸟鸣), fire=壁炉暖火(炉火). birds: false (default) plays pure real recording; true layers extra live birdsong. stop_after_minutes fades out over the last 30s and powers off the device after 1..180 minutes. Exits this Xiaozhi conversation after the reply.","inputSchema":{"type":"object","properties":{"scene":{"type":"string","enum":["rain","ocean","wind","forest","stream","birds","fire"]},"birds":{"type":"boolean"},"stop_after_minutes":{"type":"integer","minimum":1,"maximum":180}},"additionalProperties":false}})"
 };
 struct App {const char *key; passport_app_id_t id;};
 constexpr App apps[] = {
@@ -319,18 +319,20 @@ std::string call(const char *name,const cJSON *args,uint64_t token) {
                 return fail("当前固件未启用自然声景插件");
             const auto *scene = cJSON_GetObjectItemCaseSensitive(args, "scene");
             const auto *birds = cJSON_GetObjectItemCaseSensitive(args, "birds");
-            const char *scene_str = "forest";
+            const char *scene_str = "rain";
             if (scene) {
-                if (!cJSON_IsString(scene)) return fail("场景必须是 forest、stream、rain 或 birds");
+                if (!cJSON_IsString(scene)) return fail("场景必须是 rain、ocean、wind、stream、birds 或 fire");
                 scene_str = scene->valuestring;
-                if (std::strcmp(scene_str, "forest") && std::strcmp(scene_str, "stream") &&
-                    std::strcmp(scene_str, "rain") && std::strcmp(scene_str, "birds"))
-                    return fail("不支持的自然声景，可选：forest(清晨森林)、stream(山涧溪流)、rain(林间细雨)、birds(群鸟合唱)");
+                if (std::strcmp(scene_str, "rain") && std::strcmp(scene_str, "ocean") &&
+                    std::strcmp(scene_str, "wind") && std::strcmp(scene_str, "forest") &&
+                    std::strcmp(scene_str, "stream") && std::strcmp(scene_str, "birds") &&
+                    std::strcmp(scene_str, "fire"))
+                    return fail("不支持的自然声景，可选：rain(下雨)、ocean(海浪)、wind(林风)、stream(溪流)、birds(鸟鸣)、fire(炉火)");
             }
             if (birds && !cJSON_IsBool(birds)) return fail("birds 参数必须是 true 或 false");
             media.app = static_cast<passport_app_id_t>(plugin_id);
             media.source = Source::Soundscape;
-            media.soundscape_birds = birds ? cJSON_IsTrue(birds) : true;
+            media.soundscape_birds = birds ? cJSON_IsTrue(birds) : false;
             std::strcpy(media.name, scene_str);
         } else {
             media.app=APP_ID_NETEASE;
