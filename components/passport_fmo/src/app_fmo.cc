@@ -1791,6 +1791,7 @@ void run(void *){
     const bool aprs_tx_capable=broadcast_config_ok&&broadcast.enabled&&fmo::aprs_login(identity.callsign,broadcast,&aprs_login_text,&aprs_login_call);
     const bool aprs_capable=aprs_tx_capable||fmo::aprs_login(identity.callsign,fmo::BroadcastConfig{},&aprs_login_text,&aprs_login_call);
     fmo::load_relay_cache(&servers,time(nullptr));
+    if(fmo_http_refresh_stations(&servers,identity.callsign))cache_dirty=true;
     auto &relays=servers.relays;auto &count=servers.count;auto &index=servers.index;
     auto &selected=scratch->selected;selected={};bool has_selected=fmo::load_relay(&selected);
     if(has_selected){

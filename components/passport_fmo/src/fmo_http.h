@@ -1,6 +1,7 @@
 #pragma once
 #include <stdbool.h>
 #include "esp_http_server.h"
+namespace fmo { struct RelayList; }
 esp_err_t fmo_http_settings(httpd_req_t *request);
 esp_err_t fmo_http_ca(httpd_req_t *request);
 esp_err_t fmo_http_stamp(httpd_req_t *request);
@@ -14,6 +15,7 @@ void fmo_http_roll_heard(unsigned uid,unsigned stream,unsigned utc,const char *c
 void fmo_http_stop_lan();
 bool fmo_http_lan_active();
 bool fmo_http_refresh_guest_secret();
+bool fmo_http_refresh_stations(fmo::RelayList *list, const char *own_callsign, bool force=false);
 // The MQTT connection owns the mute list and confirms changes through broadcasts.
 bool fmo_app_get_mutes(char (&calls)[32][13],unsigned *count,bool *known,unsigned *relay_session);
 enum class FmoMuteResult { Submitted, Unchanged, Offline, RelayChanged, NoSnapshot, Pending, Full, Failed };

@@ -64,6 +64,20 @@ if(CONFIG_PASSPORT_PLUGIN_FMO AND NOT CMAKE_BUILD_EARLY_EXPANSION)
     add_dependencies(${COMPONENT_LIB} passport_fmo_setup_page_gz)
     target_add_binary_data(${COMPONENT_LIB} "${fmo_setup_gz}" BINARY)
 
+    set(fmo_roll_html "${CMAKE_CURRENT_SOURCE_DIR}/fmo_roll.html")
+    set(fmo_roll_gz "${CMAKE_CURRENT_BINARY_DIR}/fmo_roll.html.gz")
+    add_custom_command(
+        OUTPUT "${fmo_roll_gz}"
+        COMMAND "${python}" -c "import gzip,sys;open(sys.argv[2],'wb').write(gzip.compress(open(sys.argv[1],'rb').read(),9,mtime=0))"
+            "${fmo_roll_html}" "${fmo_roll_gz}"
+        DEPENDS "${fmo_roll_html}"
+        COMMENT "Compressing FMO roll page"
+        VERBATIM
+    )
+    add_custom_target(passport_fmo_roll_page_gz DEPENDS "${fmo_roll_gz}")
+    add_dependencies(${COMPONENT_LIB} passport_fmo_roll_page_gz)
+    target_add_binary_data(${COMPONENT_LIB} "${fmo_roll_gz}" BINARY)
+
     if(PASSPORT_FMO_DISCOVERY_ROOT OR PASSPORT_FMO_DISCOVERY_INTERMEDIATE)
         if(NOT IS_ABSOLUTE "${PASSPORT_FMO_DISCOVERY_ROOT}" OR NOT IS_ABSOLUTE "${PASSPORT_FMO_DISCOVERY_INTERMEDIATE}")
             message(FATAL_ERROR "Set both FMO discovery certificate paths to absolute paths")

@@ -17,6 +17,10 @@ bool reset_identity(std::string *error);
 bool export_identity_backup(const char *passphrase, std::string *backup_json, std::string *error);
 bool import_identity_backup(const char *backup_json, size_t size, const char *passphrase,
                             bool overwrite, std::string *error);
+bool load_renewal_source(uint8_t old_secret[64], std::string *old_pk_b64,
+                         std::string *bare_call, std::string *error);
+bool commit_renewed_identity(const uint8_t new_seed[32], const uint8_t *cert_data,
+                             size_t cert_size, std::string *error);
 bool import_certificate(const uint8_t *data, size_t size, std::string *error);
 bool load_identity(Credential *credential, uint8_t secret[64], std::string *error);
 // Strictly read-only inspection and one-way import from an existing FMO Passport fmo_cred namespace.

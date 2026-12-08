@@ -187,7 +187,7 @@ vm.runInContext(html.slice(qslStart,qslEnd),qslCtx);
 })().catch(error=>{console.error(error);process.exitCode=1});
 
 require('node:test').test('review workbench is loaded only after an explicit authorized ticket exchange',async()=>{
- const devicePage=readFileSync(join(__dirname,'../src/fmo_http.cc'),'utf8');
+ const devicePage=readFileSync(join(__dirname,'../fmo_roll.html'),'utf8');
  const script=devicePage.match(/<script>\n(history\.replaceState[\s\S]*?)<\/script>/)[1];
  const review={hidden:true,removeAttribute(name){delete this[name]}};
  const elements={

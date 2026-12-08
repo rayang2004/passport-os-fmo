@@ -1,0 +1,143 @@
+<!doctype html><html lang="zh-CN"><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>FMO 点名</title>
+<style>body{font:16px system-ui,sans-serif;max-width:40em;margin:2rem auto;padding:0 1rem}li{margin:.65rem 0}
+iframe{width:100%;height:75vh;border:0}</style>
+<h1>FMO 点名</h1><p id="status" role="status">正在读取点名记录…</p>
+<button type="button" id="open-review">打开证书 / 印章审核</button>
+<button type="button" id="close-review" hidden>关闭审核</button>
+<p id="review-status" role="status"></p>
+<iframe id="review" title="FMO 审核工作台" referrerpolicy="no-referrer"
+ sandbox="allow-scripts allow-forms allow-same-origin allow-modals" hidden></iframe>
+<details id="mute-panel"><summary>中继禁言名单</summary>
+<form id="mute-form">
+<label for="mute-call">呼号</label>
+<input id="mute-call" required maxlength="16" autocomplete="off" spellcheck="false">
+<button id="mute-submit" type="submit">禁言</button>
+</form><p id="mute-status" role="status"></p><ul id="mute-list"></ul>
+</details><ol id="events"></ol>
+<script>
+history.replaceState(null,'',location.pathname);
+const statusLine=document.getElementById('status'),list=document.getElementById('events');
+let seq=0;
+const reviewOrigin='https://fmo.simy.live';
+const openReview=document.getElementById('open-review'),closeReview=document.getElementById('close-review');
+const review=document.getElementById('review'),reviewStatus=document.getElementById('review-status');
+closeReview.onclick=()=>{
+  review.hidden=true;
+  review.removeAttribute('src');
+  closeReview.hidden=true;
+  openReview.hidden=false;
+  reviewStatus.textContent='';
+};
+openReview.onclick=async()=>{
+  openReview.disabled=true;
+  reviewStatus.textContent='正在校验审核权限…';
+  try{
+    const local=await fetch('/api/admin_ticket',{cache:'no-store'});
+    const proof=await local.json();
+    if(!local.ok||!/^[A-Za-z0-9_-]{139}$/.test(proof.ticket||''))
+      throw Error(proof.error||'本机票据不可用，请重新扫码。');
+    const result=await fetch(reviewOrigin+'/ca/ticket',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',
+      body:JSON.stringify({ticket:proof.ticket})
+    });
+    if(result.status===401||result.status===403)throw Error('签发服务未授予本机审核权限。');
+    if(!result.ok)throw Error('审核服务暂不可用。');
+    const session=await result.json();
+    if(typeof session.token!=='string'||!session.token||session.token.length>4096)
+      throw Error('审核服务未返回有效会话。');
+    const url=new URL('/ca/workbench',reviewOrigin);
+    url.search=new URLSearchParams({embed:'1',token:session.token});
+    review.src=url.href;
+    review.hidden=false;
+    closeReview.hidden=false;
+    openReview.hidden=true;
+    reviewStatus.textContent='已通过云端审核权限校验。';
+  }catch(error){reviewStatus.textContent=error.message;}
+  finally{openReview.disabled=false;}
+};
+const mutePanel=document.getElementById('mute-panel'),muteStatus=document.getElementById('mute-status');
+const muteList=document.getElementById('mute-list'),muteSubmit=document.getElementById('mute-submit');
+let muteBusy=false,muteSession=0;
+async function readMutes(){
+  const response=await fetch('/api/mute',{cache:'no-store'});
+  const data=await response.json();
+  if(!response.ok||!Array.isArray(data.items))throw Error(data.error||'暂时无法读取中继名单。');
+  muteSession=data.session;
+  muteSubmit.disabled=!data.known;
+  muteList.replaceChildren();
+  for(const item of data.items){
+    const row=document.createElement('li'),button=document.createElement('button');
+    row.textContent=item.call+' ';
+    button.type='button';
+    button.textContent='解除禁言';
+    button.disabled=!data.known;
+    button.onclick=()=>changeMute(item.call,false);
+    row.append(button);
+    muteList.append(row);
+  }
+  return data;
+}
+async function refreshMutes(){
+  if(!mutePanel.open||muteBusy)return;
+  try{
+    const data=await readMutes();
+    muteStatus.textContent=data.known?'':'等待中继广播完整名单。';
+  }catch(error){muteSubmit.disabled=true;muteList.replaceChildren();muteStatus.textContent=error.message;}
+}
+mutePanel.ontoggle=refreshMutes;
+setInterval(refreshMutes,5000);
+async function changeMute(call,add){
+  if(muteBusy)return;
+  call=call.trim().toUpperCase().replace(/^P[-.]/,'').replace(/\.[A-Z0-9]+$/,'').replace(/-\d{1,2}$/,'');
+  if(!/^[A-Z0-9]{3,12}$/.test(call)){muteStatus.textContent='请填写有效呼号。';return;}
+  if(!confirm((add?'禁言 ':'解除禁言 ')+call+'？'))return;
+  muteBusy=true;
+  const session=muteSession;
+  try{
+    const response=await fetch('/api/mute',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({call,op:add?'add':'del',session})
+    });
+    const result=await response.json();
+    if(!response.ok||!result.ok)throw Error(result.error||'禁言请求失败。');
+    if(!result.submitted){muteStatus.textContent='名单已是所需状态。';return;}
+    muteStatus.textContent='已提交，等待中继广播确认…';
+    for(let i=0;i<5;i++){
+      await new Promise(resolve=>setTimeout(resolve,1000));
+      const data=await readMutes();
+      if(data.session!==session)throw Error('中继已切换，无法确认操作。');
+      if(data.known&&data.items.some(item=>item.call===call)===add){
+        muteStatus.textContent='中继已确认。';
+        return;
+      }
+    }
+    muteStatus.textContent='中继尚未确认，请核对名单和账号权限。';
+  }catch(error){muteStatus.textContent=error.message;}
+  finally{muteBusy=false;}
+}
+document.getElementById('mute-form').onsubmit=event=>{
+  event.preventDefault();
+  changeMute(document.getElementById('mute-call').value,true);
+};
+async function poll(){
+  try{
+    const response=await fetch('/api/roll?since='+seq,{cache:'no-store'});
+    if(!response.ok)throw Error();
+    const data=await response.json();
+    if(data.seq<seq)list.replaceChildren();
+    for(const event of data.evt){
+      const row=document.createElement('li');
+      const utc=new Date(event.t*1000).toISOString().slice(11,19)+' UTC';
+      row.textContent=[utc,event.c,event.f,event.r,event.a].filter(Boolean).join(' · ');
+      list.prepend(row);
+      if(list.childElementCount>16)list.lastElementChild.remove();
+    }
+    seq=data.seq;
+    statusLine.textContent=seq?'正在接收 · 最近 16 条':'等待当前中继的语音…';
+  }catch{statusLine.textContent='暂时无法读取。若设备已关闭点名，请重新扫码。';}
+  setTimeout(poll,1500);
+}
+poll();
+</script></html>

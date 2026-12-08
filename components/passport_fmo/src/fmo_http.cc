@@ -34,6 +34,7 @@
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_mac.h"
 #include <sys/time.h>
 #endif
 extern const char fmo_root_start[] asm("_binary_passport_root_json_start");
@@ -571,6 +572,42 @@ esp_err_t restore_contacts(httpd_req_t *r,const cJSON *request){
 }
 bool fmo_http_busy(){return busy.load();}
 namespace {
+const char *post_ca_json(const char *url,const char *body,std::string *response,int *status_code){
+    esp_http_client_config_t config{};
+    config.url=url;
+    config.method=HTTP_METHOD_POST;
+    config.crt_bundle_attach=esp_crt_bundle_attach;
+    config.timeout_ms=15000;
+    config.buffer_size=512;
+    config.buffer_size_tx=512;
+    config.disable_auto_redirect=true;
+    auto client=esp_http_client_init(&config);
+    if(!client)return "无法初始化签发服务连接";
+    struct Close {esp_http_client_handle_t client;~Close(){esp_http_client_cleanup(client);}} close{client};
+    const int length=std::strlen(body);
+    if(esp_http_client_set_header(client,"Content-Type","application/json")!=ESP_OK||
+       esp_http_client_open(client,length)!=ESP_OK)return "无法连接签发服务";
+    const int64_t deadline=esp_timer_get_time()+25000000;
+    for(int at=0;at<length;){
+        if(esp_timer_get_time()>deadline)return "签发请求超时";
+        const int n=esp_http_client_write(client,body+at,length-at);
+        if(n<=0)return "签发请求中断";
+        at+=n;
+    }
+    if(esp_http_client_fetch_headers(client)<0)return "签发服务未返回有效响应";
+    *status_code=esp_http_client_get_status_code(client);
+    response->clear();response->reserve(4096);
+    char rbuf[512];
+    for(;;){
+        if(esp_timer_get_time()>deadline)return "签发服务响应超时";
+        const int n=esp_http_client_read(client,rbuf,std::min<size_t>(sizeof(rbuf),16999-response->size()));
+        if(n<0)return "签发服务响应中断";
+        if(!n)break;
+        response->append(rbuf,static_cast<size_t>(n));
+        if(response->size()>=16999)return "签发服务响应过大";
+    }
+    return esp_http_client_is_complete_data_received(client)?nullptr:"签发服务响应不完整";
+}
 esp_err_t migrate_legacy_certificate(httpd_req_t *req){
     if(!WifiManager::GetInstance().HasStationIp())return fail(req,"请先连接可上网的 Wi-Fi","wifi_required");
     if(const char *error=ensure_ca_clock())return fail(req,error);
@@ -578,58 +615,80 @@ esp_err_t migrate_legacy_certificate(httpd_req_t *req){
     fmo::MigrationProof proof;
     std::string error;
     if(!fmo::create_identity(&error)||!fmo::prepare_legacy_migration(&proof,&error))return fail(req,error.c_str());
-    Json request(cJSON_CreateObject(),cJSON_Delete);
-    if(!request||!cJSON_AddStringToObject(request.get(),"old_pk",proof.old_pk.c_str())||
-       !cJSON_AddStringToObject(request.get(),"new_pk",proof.new_pk.c_str())||
-       !cJSON_AddStringToObject(request.get(),"call",proof.call.c_str())||
-       !cJSON_AddStringToObject(request.get(),"ts",proof.timestamp.c_str())||
-       !cJSON_AddStringToObject(request.get(),"sig",proof.signature.c_str()))return fail(req,"准备迁移请求时内存不足");
-    std::unique_ptr<char,decltype(&cJSON_free)> body(cJSON_PrintUnformatted(request.get()),cJSON_free);
-    if(!body)return fail(req,"准备迁移请求时内存不足");
-
-    esp_http_client_config_t config{};
-    config.url="https://fmo.simy.live/ca/cert/migrate";
-    config.method=HTTP_METHOD_POST;
-    config.crt_bundle_attach=esp_crt_bundle_attach;
-    config.timeout_ms=12000;
-    config.buffer_size=512;
-    config.buffer_size_tx=512;
-    config.disable_auto_redirect=true;
-    auto client=esp_http_client_init(&config);
-    if(!client)return fail(req,"无法初始化证书迁移连接");
-    struct Close {esp_http_client_handle_t client;~Close(){esp_http_client_cleanup(client);}} close{client};
-    const int length=std::strlen(body.get());
-    if(esp_http_client_set_header(client,"Content-Type","application/json")!=ESP_OK||
-       esp_http_client_open(client,length)!=ESP_OK)return fail(req,"无法连接证书迁移服务");
-    const int64_t deadline=esp_timer_get_time()+20000000;
-    for(int at=0;at<length;){
-        if(esp_timer_get_time()>deadline)return fail(req,"证书迁移请求超时");
-        const int n=esp_http_client_write(client,body.get()+at,length-at);
-        if(n<=0)return fail(req,"证书迁移请求中断");
-        at+=n;
-    }
-    if(esp_http_client_fetch_headers(client)<0)return fail(req,"证书迁移服务未返回有效响应");
-    const int code=esp_http_client_get_status_code(client);
+    char body[512]{};
+    const int blen=std::snprintf(body,sizeof(body),
+        "{\"old_pk\":\"%s\",\"new_pk\":\"%s\",\"call\":\"%s\",\"ts\":\"%s\",\"sig\":\"%s\"}",
+        proof.old_pk.c_str(),proof.new_pk.c_str(),proof.call.c_str(),proof.timestamp.c_str(),proof.signature.c_str());
+    if(blen<=0||static_cast<size_t>(blen)>=sizeof(body))return fail(req,"准备迁移请求失败");
+    std::string response;int code=0;
+    if(const char *e=post_ca_json("https://fmo.simy.live/ca/cert/migrate",body,&response,&code))return fail(req,e);
     if(code<200||code>=300)return fail(req,"签发服务暂不可用或拒绝迁移");
-    std::vector<char> response(17000,0);
-    size_t used=0;
-    while(used<response.size()-1){
-        if(esp_timer_get_time()>deadline)return fail(req,"证书迁移响应超时，请查询本机签发状态");
-        const int n=esp_http_client_read(client,response.data()+used,response.size()-1-used);
-        if(n<0)return fail(req,"证书迁移响应中断，请查询本机签发状态");
-        if(!n)break;
-        used+=n;
-    }
-    if(used==response.size()-1||!esp_http_client_is_complete_data_received(client))
-        return fail(req,"证书迁移响应不完整，请查询本机签发状态");
-    Json result(cJSON_ParseWithLengthOpts(response.data(),used+1,nullptr,true),cJSON_Delete);
+    Json result(cJSON_ParseWithLengthOpts(response.data(),response.size()+1,nullptr,true),cJSON_Delete);
     const char *state=field(result.get(),"state"),*cert=field(result.get(),"cert");
     if(!state||std::strcmp(state,"ready")||!cert||!*cert||std::strlen(cert)>16384)
         return fail(req,"签发服务未返回换发证书，请查询本机签发状态");
-    std::vector<uint8_t> decoded(12288);
-    size_t count=0;
+    std::vector<uint8_t> decoded(12288);size_t count=0;
     if(!fmo::unbase64(cert,decoded.data(),decoded.size(),&count))return fail(req,"换发证书编码无效");
     if(!fmo::import_migrated_certificate(decoded.data(),count,proof,&error))return fail(req,error.c_str());
+    return status(req);
+}
+esp_err_t renew_certificate(httpd_req_t *req){
+    if(!WifiManager::GetInstance().HasStationIp())return fail(req,"请先连接可上网的 Wi-Fi","wifi_required");
+    if(const char *error=ensure_ca_clock())return fail(req,error);
+    uint8_t old_sk[64]{};
+    std::string old_pk,bare_call,error;
+    if(!fmo::load_renewal_source(old_sk,&old_pk,&bare_call,&error))return fail(req,error.c_str());
+    struct WipeSk { uint8_t *p; ~WipeSk(){sodium_memzero(p,64);} } wipe_sk{old_sk};
+    char nonce_url[128]{};
+    std::snprintf(nonce_url,sizeof(nonce_url),"https://fmo.simy.live/ca/cert/renew/nonce?pk=%s",old_pk.c_str());
+    uint8_t nbuf[512]{};size_t nused=0;
+    if(const char *e=download_fmo_resource(nonce_url,nbuf,sizeof(nbuf)-1,&nused))return fail(req,e);
+    nbuf[nused]=0;
+    Json nj(cJSON_ParseWithLengthOpts(reinterpret_cast<const char *>(nbuf),nused+1,nullptr,true),cJSON_Delete);
+    const char *nonce=field(nj.get(),"nonce");
+    if(!nonce||!nonce[0]||std::strlen(nonce)>128)return fail(req,"续期挑战响应异常，请重试");
+    uint8_t new_seed[32]{},new_pk[32]{},tmp_sk[64]{},sig[64]{},mac[6]{};
+    esp_fill_random(new_seed,sizeof(new_seed));
+    struct WipeSeed { uint8_t *p; ~WipeSeed(){sodium_memzero(p,32);} } wipe_seed{new_seed};
+    crypto_sign_seed_keypair(new_pk,tmp_sk,new_seed);
+    sodium_memzero(tmp_sk,sizeof(tmp_sk));
+    const std::string new_pk_b64=fmo::base64url(new_pk,sizeof(new_pk));
+#ifdef ESP_PLATFORM
+    esp_efuse_mac_get_default(mac);
+#endif
+    char mac_s[18]{},msg[320]{},body[640]{};
+    std::snprintf(mac_s,sizeof(mac_s),"%02x:%02x:%02x:%02x:%02x:%02x",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+    const long long ts=static_cast<long long>(time(nullptr));
+    const int mlen=std::snprintf(msg,sizeof(msg),"FMO-CERT-RENEW-V1|%s|%s|%s|%s|%s|%lld",
+                                 old_pk.c_str(),new_pk_b64.c_str(),bare_call.c_str(),mac_s,nonce,ts);
+    if(mlen<=0||static_cast<size_t>(mlen)>=sizeof(msg)||
+       crypto_sign_detached(sig,nullptr,reinterpret_cast<const uint8_t *>(msg),static_cast<size_t>(mlen),old_sk)!=0)
+        return fail(req,"续期签名失败");
+    sodium_memzero(old_sk,sizeof(old_sk));
+    const int blen=std::snprintf(body,sizeof(body),
+        "{\"old_pk\":\"%s\",\"new_pk\":\"%s\",\"call\":\"%s\",\"mac\":\"%s\",\"nonce\":\"%s\",\"ts\":\"%lld\",\"sig\":\"%s\"}",
+        old_pk.c_str(),new_pk_b64.c_str(),bare_call.c_str(),mac_s,nonce,ts,fmo::base64url(sig,sizeof(sig)).c_str());
+    if(blen<=0||static_cast<size_t>(blen)>=sizeof(body))return fail(req,"准备续期请求失败");
+    std::string response;int code=0;
+    if(const char *e=post_ca_json("https://fmo.simy.live/ca/cert/renew",body,&response,&code))return fail(req,e);
+    Json result(cJSON_ParseWithLengthOpts(response.data(),response.size()+1,nullptr,true),cJSON_Delete);
+    const char *state=field(result.get(),"state"),*cert=field(result.get(),"cert");
+    if(code<200||code>=300||!state||std::strcmp(state,"ready")){
+        const char *detail=field(result.get(),"message");
+        if(!detail||!detail[0])detail=field(result.get(),"error");
+        if(detail&&detail[0]&&std::strlen(detail)<=240)return fail(req,detail);
+        if(state&&!std::strcmp(state,"revoked"))return fail(req,"证书已被吊销，请重置身份后重新申请");
+        if(state&&!std::strcmp(state,"conflict"))return fail(req,"新公钥已被占用，请重试续期");
+        if(state&&!std::strcmp(state,"mac_changed"))return fail(req,"设备 MAC 变更，需人工处理或重新申请");
+        return fail(req,"签发服务拒绝或暂不支持续期");
+    }
+    if(!cert||!*cert||std::strlen(cert)>16384)return fail(req,"续期证书字段缺失");
+    std::vector<uint8_t> decoded(12288);size_t count=0;
+    if(!fmo::unbase64(cert,decoded.data(),decoded.size(),&count))return fail(req,"续期证书编码无效");
+    if(!fmo::commit_renewed_identity(new_seed,decoded.data(),count,&error))return fail(req,error.c_str());
+    fmo::clear_crl_cache();
+    fmo::Credential imported;
+    if(fmo::public_identity(nullptr,&imported,nullptr))fmo::revocation_bind(imported);
     return status(req);
 }
 }
@@ -674,6 +733,7 @@ esp_err_t fmo_http_settings(httpd_req_t *r){
     }
     if(!std::strcmp(action,"check_crl"))return refresh_crls(r);
     if(!std::strcmp(action,"migrate_legacy"))return migrate_legacy_certificate(r);
+    if(!std::strcmp(action,"renew_cert"))return renew_certificate(r);
     if(!std::strcmp(action,"sentinel")){
         const auto *be=cJSON_GetObjectItemCaseSensitive(j.get(),"boot_enabled");
         if(!cJSON_IsBool(be))return fail(r,"后台守听参数无效");
@@ -758,6 +818,13 @@ esp_err_t fmo_http_settings(httpd_req_t *r){
         if(!fmo::save_beep_config(cfg))return fail(r,"信令音配置保存失败，请重试");
     }else if(!std::strcmp(action,"select_builtin_relay")){
         if(!fmo::clear_relay(&error))return fail(r,error.c_str());
+    }else if(!std::strcmp(action,"refresh_servers")){
+        fmo::RelayList list;
+        const uint32_t now=time(nullptr);
+        fmo::load_relay_cache(&list,now);
+        fmo::Credential cred;
+        fmo::public_identity(nullptr,&cred,nullptr);
+        if(fmo_http_refresh_stations(&list,cred.callsign,true))fmo::save_relay_cache(list,now);
     }else if(!std::strcmp(action,"select_relay")){
         const auto *uid=cJSON_GetObjectItemCaseSensitive(j.get(),"uid");
         if(!cJSON_IsNumber(uid)||uid->valuedouble<1||uid->valuedouble>UINT32_MAX||uid->valuedouble!=static_cast<uint32_t>(uid->valuedouble))return fail(r,"服务器选择无效");
@@ -1098,6 +1165,8 @@ esp_err_t fmo_http_beep(httpd_req_t *r){
 #ifdef ESP_PLATFORM
 extern const char fmo_setup_page_start[] asm("_binary_fmo_setup_html_gz_start");
 extern const char fmo_setup_page_end[] asm("_binary_fmo_setup_html_gz_end");
+extern const char fmo_roll_page_start[] asm("_binary_fmo_roll_html_gz_start");
+extern const char fmo_roll_page_end[] asm("_binary_fmo_roll_html_gz_end");
 
 namespace {
 httpd_handle_t s_lan_server = nullptr;
@@ -1288,150 +1357,9 @@ esp_err_t handler_roll_page(httpd_req_t *req){
     httpd_resp_set_hdr(req,"Set-Cookie",cookie);
     httpd_resp_set_hdr(req,"Referrer-Policy","no-referrer");
     httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    httpd_resp_set_hdr(req,"Content-Encoding","gzip");
     httpd_resp_set_type(req,"text/html; charset=utf-8");
-    return httpd_resp_sendstr(req,R"HTML(<!doctype html><html lang="zh-CN"><meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>FMO 点名</title>
-<style>body{font:16px system-ui,sans-serif;max-width:40em;margin:2rem auto;padding:0 1rem}li{margin:.65rem 0}
-iframe{width:100%;height:75vh;border:0}</style>
-<h1>FMO 点名</h1><p id="status" role="status">正在读取点名记录…</p>
-<button type="button" id="open-review">打开证书 / 印章审核</button>
-<button type="button" id="close-review" hidden>关闭审核</button>
-<p id="review-status" role="status"></p>
-<iframe id="review" title="FMO 审核工作台" referrerpolicy="no-referrer"
- sandbox="allow-scripts allow-forms allow-same-origin allow-modals" hidden></iframe>
-<details id="mute-panel"><summary>中继禁言名单</summary>
-<form id="mute-form">
-<label for="mute-call">呼号</label>
-<input id="mute-call" required maxlength="16" autocomplete="off" spellcheck="false">
-<button id="mute-submit" type="submit">禁言</button>
-</form><p id="mute-status" role="status"></p><ul id="mute-list"></ul>
-</details><ol id="events"></ol>
-<script>
-history.replaceState(null,'',location.pathname);
-const statusLine=document.getElementById('status'),list=document.getElementById('events');
-let seq=0;
-const reviewOrigin='https://fmo.simy.live';
-const openReview=document.getElementById('open-review'),closeReview=document.getElementById('close-review');
-const review=document.getElementById('review'),reviewStatus=document.getElementById('review-status');
-closeReview.onclick=()=>{
-  review.hidden=true;
-  review.removeAttribute('src');
-  closeReview.hidden=true;
-  openReview.hidden=false;
-  reviewStatus.textContent='';
-};
-openReview.onclick=async()=>{
-  openReview.disabled=true;
-  reviewStatus.textContent='正在校验审核权限…';
-  try{
-    const local=await fetch('/api/admin_ticket',{cache:'no-store'});
-    const proof=await local.json();
-    if(!local.ok||!/^[A-Za-z0-9_-]{139}$/.test(proof.ticket||''))
-      throw Error(proof.error||'本机票据不可用，请重新扫码。');
-    const result=await fetch(reviewOrigin+'/ca/ticket',{
-      method:'POST',headers:{'Content-Type':'application/json'},
-      cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',
-      body:JSON.stringify({ticket:proof.ticket})
-    });
-    if(result.status===401||result.status===403)throw Error('签发服务未授予本机审核权限。');
-    if(!result.ok)throw Error('审核服务暂不可用。');
-    const session=await result.json();
-    if(typeof session.token!=='string'||!session.token||session.token.length>4096)
-      throw Error('审核服务未返回有效会话。');
-    const url=new URL('/ca/workbench',reviewOrigin);
-    url.search=new URLSearchParams({embed:'1',token:session.token});
-    review.src=url.href;
-    review.hidden=false;
-    closeReview.hidden=false;
-    openReview.hidden=true;
-    reviewStatus.textContent='已通过云端审核权限校验。';
-  }catch(error){reviewStatus.textContent=error.message;}
-  finally{openReview.disabled=false;}
-};
-const mutePanel=document.getElementById('mute-panel'),muteStatus=document.getElementById('mute-status');
-const muteList=document.getElementById('mute-list'),muteSubmit=document.getElementById('mute-submit');
-let muteBusy=false,muteSession=0;
-async function readMutes(){
-  const response=await fetch('/api/mute',{cache:'no-store'});
-  const data=await response.json();
-  if(!response.ok||!Array.isArray(data.items))throw Error(data.error||'暂时无法读取中继名单。');
-  muteSession=data.session;
-  muteSubmit.disabled=!data.known;
-  muteList.replaceChildren();
-  for(const item of data.items){
-    const row=document.createElement('li'),button=document.createElement('button');
-    row.textContent=item.call+' ';
-    button.type='button';
-    button.textContent='解除禁言';
-    button.disabled=!data.known;
-    button.onclick=()=>changeMute(item.call,false);
-    row.append(button);
-    muteList.append(row);
-  }
-  return data;
-}
-async function refreshMutes(){
-  if(!mutePanel.open||muteBusy)return;
-  try{
-    const data=await readMutes();
-    muteStatus.textContent=data.known?'':'等待中继广播完整名单。';
-  }catch(error){muteSubmit.disabled=true;muteList.replaceChildren();muteStatus.textContent=error.message;}
-}
-mutePanel.ontoggle=refreshMutes;
-setInterval(refreshMutes,5000);
-async function changeMute(call,add){
-  if(muteBusy)return;
-  call=call.trim().toUpperCase().replace(/^P[-.]/,'').replace(/\.[A-Z0-9]+$/,'').replace(/-\d{1,2}$/,'');
-  if(!/^[A-Z0-9]{3,12}$/.test(call)){muteStatus.textContent='请填写有效呼号。';return;}
-  if(!confirm((add?'禁言 ':'解除禁言 ')+call+'？'))return;
-  muteBusy=true;
-  const session=muteSession;
-  try{
-    const response=await fetch('/api/mute',{
-      method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({call,op:add?'add':'del',session})
-    });
-    const result=await response.json();
-    if(!response.ok||!result.ok)throw Error(result.error||'禁言请求失败。');
-    if(!result.submitted){muteStatus.textContent='名单已是所需状态。';return;}
-    muteStatus.textContent='已提交，等待中继广播确认…';
-    for(let i=0;i<5;i++){
-      await new Promise(resolve=>setTimeout(resolve,1000));
-      const data=await readMutes();
-      if(data.session!==session)throw Error('中继已切换，无法确认操作。');
-      if(data.known&&data.items.some(item=>item.call===call)===add){
-        muteStatus.textContent='中继已确认。';
-        return;
-      }
-    }
-    muteStatus.textContent='中继尚未确认，请核对名单和账号权限。';
-  }catch(error){muteStatus.textContent=error.message;}
-  finally{muteBusy=false;}
-}
-document.getElementById('mute-form').onsubmit=event=>{
-  event.preventDefault();
-  changeMute(document.getElementById('mute-call').value,true);
-};
-async function poll(){
-  try{
-    const response=await fetch('/api/roll?since='+seq,{cache:'no-store'});
-    if(!response.ok)throw Error();
-    const data=await response.json();
-    if(data.seq<seq)list.replaceChildren();
-    for(const event of data.evt){
-      const row=document.createElement('li');
-      const utc=new Date(event.t*1000).toISOString().slice(11,19)+' UTC';
-      row.textContent=[utc,event.c,event.f,event.r,event.a].filter(Boolean).join(' · ');
-      list.prepend(row);
-      if(list.childElementCount>16)list.lastElementChild.remove();
-    }
-    seq=data.seq;
-    statusLine.textContent=seq?'正在接收 · 最近 16 条':'等待当前中继的语音…';
-  }catch{statusLine.textContent='暂时无法读取。若设备已关闭点名，请重新扫码。';}
-  setTimeout(poll,1500);
-}
-poll();
-</script></html>)HTML");
+    return httpd_resp_send(req,fmo_roll_page_start,fmo_roll_page_end-fmo_roll_page_start);
 }
 esp_err_t handler_lan_setup(httpd_req_t *req) {
     if (!lan_token_ok(req)) return send_unauthorized(req);
@@ -1673,5 +1601,91 @@ bool fmo_http_refresh_guest_secret() {
     }
     s_next_try_us = now + 60'000'000LL;
     return false;
+}
+
+static bool hex64_to_bytes(const char *hex, uint8_t out[32]) {
+    if (!hex || std::strlen(hex) != 64) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (unsigned i = 0; i < 32; ++i) {
+        const int hi = nib(hex[2 * i]), lo = nib(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+bool fmo_http_refresh_stations(fmo::RelayList *list, const char *own_callsign, bool force) {
+    if (!list) return false;
+    static int64_t s_next_try_us = 0;
+    const int64_t now_us = esp_timer_get_time();
+    if (!force && now_us < s_next_try_us) return false;
+    const uint32_t utc = time(nullptr);
+    if (utc < 1700000000u || !WifiManager::GetInstance().HasStationIp()) return false;
+    if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < 45056) return false;
+    constexpr size_t kCap = 12288;
+    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[kCap]);
+    if (!buf) return false;
+    size_t used = 0;
+    const char *err = download_fmo_resource("https://fmo.simy.live/fw/station/active.json", buf.get(), kCap - 1, &used);
+    if (err || !used) {
+        ESP_LOGW("fmo_http", "active.json fetch skipped: %s", err ? err : "empty");
+        s_next_try_us = now_us + 60'000'000LL;
+        return false;
+    }
+    buf[used] = 0;
+    Json root(cJSON_ParseWithLengthOpts(reinterpret_cast<const char *>(buf.get()), used + 1, nullptr, true), cJSON_Delete);
+    buf.reset();
+    const auto *stations = cJSON_GetObjectItemCaseSensitive(root.get(), "stations");
+    if (!cJSON_IsArray(stations)) {
+        s_next_try_us = now_us + 60'000'000LL;
+        return false;
+    }
+    const uint32_t until = utc + 900u;
+    bool changed = false;
+    for (int pass = 0; pass < 2; ++pass) {
+        const cJSON *st = nullptr;
+        cJSON_ArrayForEach(st, stations) {
+            if (list->count >= fmo::RelayList::capacity) break;
+            if (!cJSON_IsObject(st)) continue;
+            if (cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(st, "connectable"))) continue;
+            const char *call = field(st, "call");
+            const char *host = field(st, "url");
+            const char *fp_hex = field(st, "fp");
+            const char *name = field(st, "name");
+            const char *eco = field(st, "ecosystem");
+            const auto *uid_v = cJSON_GetObjectItemCaseSensitive(st, "uid");
+            const auto *port_v = cJSON_GetObjectItemCaseSensitive(st, "port");
+            if (!call || !host || !fp_hex || !cJSON_IsNumber(uid_v) || !cJSON_IsNumber(port_v)) continue;
+            const bool preferred = (eco && std::strcmp(eco, "official") != 0) ||
+                                   fmo::is_official_interop_relay(call) ||
+                                   (own_callsign && own_callsign[0] && fmo::is_own_relay(call, own_callsign));
+            if ((pass == 0) != preferred) continue;
+            fmo::Relay r{};
+            if (uid_v->valuedouble < 1 || uid_v->valuedouble > UINT32_MAX ||
+                port_v->valuedouble < 1 || port_v->valuedouble > 65535 ||
+                std::strlen(host) >= sizeof(r.host) || std::strlen(call) >= sizeof(r.callsign) ||
+                !hex64_to_bytes(fp_hex, r.fingerprint)) continue;
+            r.uid = static_cast<uint32_t>(uid_v->valuedouble);
+            r.port = static_cast<uint16_t>(port_v->valuedouble);
+            std::strcpy(r.host, host);
+            std::strcpy(r.callsign, call);
+            if (name && name[0]) std::snprintf(r.name, sizeof(r.name), "%s", name);
+            fmo::StationStatus ss{};
+            ss.valid_until = until;
+            const auto *on_v = cJSON_GetObjectItemCaseSensitive(st, "online");
+            const auto *pk_v = cJSON_GetObjectItemCaseSensitive(st, "peak");
+            if (cJSON_IsNumber(on_v) && on_v->valuedouble >= 0) ss.online = static_cast<uint32_t>(on_v->valuedouble);
+            if (cJSON_IsNumber(pk_v) && pk_v->valuedouble >= 0) ss.peak = static_cast<uint32_t>(pk_v->valuedouble);
+            if (list->add(r, until, utc, &ss)) changed = true;
+        }
+    }
+    s_next_try_us = now_us + 300'000'000LL;
+    ESP_LOGI("fmo_http", "active.json synced: count=%u changed=%d", static_cast<unsigned>(list->count), changed ? 1 : 0);
+    return changed;
 }
 #endif

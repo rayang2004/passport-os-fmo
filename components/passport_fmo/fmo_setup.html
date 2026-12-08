@@ -90,6 +90,7 @@ a{color:var(--green)}
 <button id="fmoImportLegacy" class="secondary" type="button" hidden>从原 FMO 固件导入有效证书</button>
 <button id="fmoInit" class="secondary" type="button">创建本机 FMO 身份</button>
 <button id="fmoRefresh" class="secondary" type="button">查询本机与签发状态</button>
+<button id="fmoRenewCert" class="secondary" type="button">免审核续期证书</button>
 <button id="fmoResetIdentity" class="secondary" type="button">重置已吊销身份</button>
 <p id="fmoIdentity" class="help"></p>
 <p id="fmoCertHealth" class="status" role="status" aria-live="polite" hidden></p>
@@ -282,7 +283,7 @@ async function caDirectRequest(path,body,timeoutMs=45000){
 }
 let fmoBusy=false,fmoPollTimer=null,fmoPollCount=0;
 function stopFmoPoll(){clearTimeout(fmoPollTimer);fmoPollTimer=null;fmoPollCount=0}
-function lockFmo(locked){for(const id of ['fmoConnectWifi','fmoImportLegacy','fmoMigrateLegacy','fmoCheckCrl','fmoBackupPass','fmoExportBackup','fmoBackupFile','fmoRestoreBackup','fmoReadAprs','fmoSaveAprs','fmoAprsEnabled','fmoAprsLegacy','fmoAprsGrid','fmoAprsSsid','fmoAprsFrequency','fmoAprsHeight','fmoAprsRig','fmoAprsAntenna','fmoOpenQsl','fmoLinkQso','fmoReadLinkQso','fmoLinkCardFile','fmoSaveLinkCard','fmoReadBook','fmoExportBook','fmoRestoreBookFile','fmoRestoreBook','fmoRestoreCloudBook','fmoBackupCloudBook','fmoAutoBackupBook','fmoReadStamp','fmoStampStyle','fmoStampColor','fmoStampLabel','fmoSaveStamp','fmoStampFile','fmoStampThreshold','fmoStampInvert','fmoUploadStamp','fmoExportStamp','fmoClearStamp','fmoBeepEnabled','fmoBeepSelect','fmoBeepRefresh','fmoBeepPreview','fmoBeepApply','fmoBeepFile','fmoBeepPreviewLocal','fmoBeepUploadLocal','fmoBeepClear','fmoSentinelBoot','fmoCompatTx','fmoInit','fmoRefresh','fmoResetIdentity','fmoApply','fmoSaveRelay','fmoRefreshServers','fmoSelectServer','fmoUseBuiltin','fmoServerList','fmoPhoto','fmoCallsign','fmoPhone','fmoHost','fmoPort','fmoRelayCall','fmoRelayUid','fmoFingerprint']){const el=$(id);if(el)el.disabled=locked||((id==='fmoUploadStamp')&&!stampCustomPixels)||((id==='fmoBeepUploadLocal')&&!localBeepFbep)||((id==='fmoSaveLinkCard')&&!localLinkCard);}}
+function lockFmo(locked){for(const id of ['fmoConnectWifi','fmoImportLegacy','fmoMigrateLegacy','fmoCheckCrl','fmoBackupPass','fmoExportBackup','fmoBackupFile','fmoRestoreBackup','fmoReadAprs','fmoSaveAprs','fmoAprsEnabled','fmoAprsLegacy','fmoAprsGrid','fmoAprsSsid','fmoAprsFrequency','fmoAprsHeight','fmoAprsRig','fmoAprsAntenna','fmoOpenQsl','fmoLinkQso','fmoReadLinkQso','fmoLinkCardFile','fmoSaveLinkCard','fmoReadBook','fmoExportBook','fmoRestoreBookFile','fmoRestoreBook','fmoRestoreCloudBook','fmoBackupCloudBook','fmoAutoBackupBook','fmoReadStamp','fmoStampStyle','fmoStampColor','fmoStampLabel','fmoSaveStamp','fmoStampFile','fmoStampThreshold','fmoStampInvert','fmoUploadStamp','fmoExportStamp','fmoClearStamp','fmoBeepEnabled','fmoBeepSelect','fmoBeepRefresh','fmoBeepPreview','fmoBeepApply','fmoBeepFile','fmoBeepPreviewLocal','fmoBeepUploadLocal','fmoBeepClear','fmoSentinelBoot','fmoCompatTx','fmoInit','fmoRefresh','fmoRenewCert','fmoResetIdentity','fmoApply','fmoSaveRelay','fmoRefreshServers','fmoSelectServer','fmoUseBuiltin','fmoServerList','fmoPhoto','fmoCallsign','fmoPhone','fmoHost','fmoPort','fmoRelayCall','fmoRelayUid','fmoFingerprint']){const el=$(id);if(el)el.disabled=locked||((id==='fmoUploadStamp')&&!stampCustomPixels)||((id==='fmoBeepUploadLocal')&&!localBeepFbep)||((id==='fmoSaveLinkCard')&&!localLinkCard);}}
 async function fmoOperation(work,target='fmoStatus'){if(fmoBusy||saveInProgress)return;fmoBusy=true;lockFmo(true);try{await work()}catch(e){say(target,e.message,true)}finally{fmoBusy=false;lockFmo(false)}}
 async function syncPhoneTime(){try{await api('/api/time',{epoch:Math.floor(Date.now()/1000),tz_minutes:-new Date().getTimezoneOffset()})}catch(e){}}
 async function ensureFmoWifi(target='fmoStatus'){
@@ -1340,6 +1341,16 @@ $('fmoRestoreBackup').onclick=()=>fmoOperation(async()=>{
  }
 },'fmoBackupStatus');
 $('fmoRefresh').onclick=()=>fmoOperation(async()=>{stopFmoPoll();await fmoCheck()});
+$('fmoRenewCert').onclick=()=>fmoOperation(async()=>{
+ if(!confirm('使用当前设备密钥签名向签发服务申请免审核续期（会切换为新的随机密钥并换发新证书）？'))return;
+ stopFmoPoll();await syncPhoneTime();
+ say('fmoStatus','正在向签发服务请求免审核续期…');
+ const state=await fmoOnlineRequest(()=>api('/api/fmo',{action:'renew_cert'}));
+ if(!state.ready)throw Error('续期证书未能生效。');
+ if($('fmoCertHealth')){$('fmoCertHealth').hidden=true;$('fmoCertHealth').textContent='';}
+ await fmoLocal();
+ say('fmoStatus',`证书已免审核续期并切换新密钥（${state.callsign} · UID ${state.uid}），建议重新导出一次加密备份。`);
+});
 async function fmoPhotoData(file){
  if(!file||!file.type.startsWith('image/')||!file.size||file.size>20*1024*1024)throw Error('请选择不超过20 MB的证件合照。');
  let url,timer;
@@ -1378,7 +1389,12 @@ $('fmoApply').onclick=()=>fmoOperation(async()=>{
  if(result.error||result.ok===false)throw Error(result.message||result.error||'申请被服务端拒绝。');
  $('fmoPhoto').value='';stopFmoPoll();say('fmoStatus','已提交，正在查询审核状态…');await fmoCheck(callsign);
 });
-$('fmoRefreshServers').onclick=()=>fmoOperation(async()=>{const state=await fmoLocal();say('fmoStatus',(state.servers||[]).length?`已读取 ${state.servers.length} 台有效服务器。`:'尚未缓存有效服务器。请取得证书后打开设备FMO，等待签名广播。')});
+$('fmoRefreshServers').onclick=()=>fmoOperation(async()=>{
+ say('fmoStatus','正在拉取云端活跃中继目录…');
+ try{await fmoOnlineRequest(()=>api('/api/fmo',{action:'refresh_servers'}));}catch(_){}
+ const state=await fmoLocal();
+ say('fmoStatus',(state.servers||[]).length?`已更新 ${state.servers.length} 台可连接服务器。`:'尚未获取到有效服务器，请确认已联网或打开设备 FMO 等待签名广播。');
+});
 $('fmoSelectServer').onclick=()=>fmoOperation(async()=>{const uid=Number($('fmoServerList').value);if(!Number.isInteger(uid)||uid<1||uid>4294967295)throw Error('请先选择有效服务器。');await api('/api/fmo',{action:'select_relay',uid});await fmoLocal();say('fmoStatus','服务器已选定，返回设备打开FMO即可连接。')});
 $('fmoUseBuiltin').onclick=()=>fmoOperation(async()=>{await api('/api/fmo',{action:'select_builtin_relay'});await fmoLocal();say('fmoStatus','已切换到 PASSPORT 内置中继台（兜底），返回设备打开 FMO 即可连接。')});
 $('fmoSaveRelay').onclick=()=>fmoOperation(async()=>{
