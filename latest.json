@@ -1,0 +1,32 @@
+{
+  "edition": "午间简报 · 12/12 11:54",
+  "updated_at": "2026-12-12T11:54:32+08:00",
+  "audio": "latest.mp3",
+  "audio_bytes": 334656,
+  "items": [
+    {
+      "cat": "科技",
+      "title": "Linux 之父托瓦兹主张给路径组件设大小限制，以防止文件 / 目录名称过长"
+    },
+    {
+      "cat": "科技",
+      "title": "国铁澄清：铁路畅行积分并非年底统一清零，而是实行滚动有效期"
+    },
+    {
+      "cat": "国际",
+      "title": "「在街上不要說中文」：東京推人落軌案後，在日華人夾在悲傷與敵意之間"
+    },
+    {
+      "cat": "国际",
+      "title": "哈里、梅根、馬克龍全遭殃 道德黑客曝光護照資料外洩事件"
+    },
+    {
+      "cat": "金融",
+      "title": "Fed's Goolsbee worries that inflation is 'ge"
+    },
+    {
+      "cat": "金融",
+      "title": "Prediction markets whiff on Time ‘Person of "
+    }
+  ]
+}
