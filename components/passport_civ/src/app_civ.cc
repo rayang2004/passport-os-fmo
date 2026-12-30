@@ -287,9 +287,10 @@ void civ_start(void) {
     const auto *h = passport_plugin_host();
     if (h && h->keep_awake) h->keep_awake();
 
-    bsp_lvgl_lock();
-    build_ui_locked();
-    bsp_lvgl_unlock();
+    if (bsp_lvgl_lock(200)) {
+        build_ui_locked();
+        bsp_lvgl_unlock();
+    }
 
     civ_ldn_enter();
 }
@@ -300,16 +301,17 @@ void civ_stop(void) {
 
     civ_ldn_exit();
 
-    bsp_lvgl_lock();
-    if (s_timer) {
-        lv_timer_delete(s_timer);
-        s_timer = nullptr;
+    if (bsp_lvgl_lock(200)) {
+        if (s_timer) {
+            lv_timer_delete(s_timer);
+            s_timer = nullptr;
+        }
+        if (s_screen) {
+            lv_obj_delete(s_screen);
+            s_screen = nullptr;
+        }
+        bsp_lvgl_unlock();
     }
-    if (s_screen) {
-        lv_obj_delete(s_screen);
-        s_screen = nullptr;
-    }
-    bsp_lvgl_unlock();
 
     if (s_ws_owned) {
         audio_workspace::release(audio_workspace::Owner::Plugin);
