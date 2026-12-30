@@ -238,4 +238,28 @@ if [ -d components/passport_civ/tests ]; then
         echo "NOTE: mbedtls source not found; run test_civ_blob_store.c and test_civ_crypto.c via Lume/CI"
     fi
 fi
+if [ -f components/passport_perch/tests/test_perch_res.py ]; then
+    python3 components/passport_perch/tests/test_perch_res.py
+fi
+if [ -f components/passport_byd/tests/test_byd_core.c ]; then
+    byd_mbedtls="${MBEDTLS_DIR:-/opt/esp-idf/components/mbedtls/mbedtls}"
+    if [ -f "$byd_mbedtls/library/aes.c" ]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -DMBEDTLS_CONFIG_FILE='"byd_mbedtls_config.h"' \
+            -Icomponents/passport_byd/src -Icomponents/passport_byd/tests -I"$byd_mbedtls/include" \
+            components/passport_byd/tests/test_byd_core.c \
+            components/passport_byd/src/byd_legacy_frames.c \
+            components/passport_byd/src/byd_legacy_crypto.c \
+            components/passport_byd/src/byd_ble_dk_codec.c \
+            components/passport_byd/src/ble_vehicle.c \
+            components/passport_byd/src/byd_key_store.c \
+            "$byd_mbedtls/library/aes.c" \
+            "$byd_mbedtls/library/sha256.c" \
+            "$byd_mbedtls/library/platform_util.c" \
+            -o "$test_dir/byd-core"
+        "$test_dir/byd-core"
+    else
+        echo "NOTE: mbedtls source not found; run test_byd_core.c via Lume/CI"
+    fi
+fi
 echo "Host regression tests: PASS"

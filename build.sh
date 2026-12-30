@@ -120,8 +120,8 @@ if [ "${1:-}" = "civ" ]; then
     "$IDF_PY" -B build-civ -DSDKCONFIG="$PROJECT_DIR/build-civ/sdkconfig" \
         -DIDF_TARGET=esp32c3 -DPASSPORT_PUBLIC_RELEASE=ON \
         -DPASSPORT_MUSE_USE_JOLLYBOT=OFF build \
-        merge-bin -o FoloToy-AI-Passport-full.bin
-    python3 tools/verify_firmware.py build-civ
+        merge-bin -o FoloToy-AI-Passport-full.bin || exit $?
+    python3 tools/verify_firmware.py build-civ || exit $?
     exit 0
 fi
 

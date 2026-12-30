@@ -1,0 +1,6 @@
+#pragma once
+
+#define MBEDTLS_AES_C
+#define MBEDTLS_CIPHER_MODE_CBC
+#define MBEDTLS_SHA256_C
+#define MBEDTLS_PLATFORM_UTIL_C

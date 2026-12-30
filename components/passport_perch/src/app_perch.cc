@@ -24,6 +24,9 @@
 
 extern "C" {
 extern const lv_font_t perch_font_16_extra;
+#if defined(PERCH_HAS_EXT_ASSETS) && PERCH_HAS_EXT_ASSETS
+#include "perch_res_store.h"
+#else
 extern const uint8_t _binary_scene_rain_pi8_start[];
 extern const uint8_t _binary_scene_rain_pi8_end[];
 extern const uint8_t _binary_scene_ocean_pi8_start[];
@@ -36,6 +39,7 @@ extern const uint8_t _binary_scene_birds_pi8_start[];
 extern const uint8_t _binary_scene_birds_pi8_end[];
 extern const uint8_t _binary_scene_fire_pi8_start[];
 extern const uint8_t _binary_scene_fire_pi8_end[];
+#endif
 }
 
 namespace {
@@ -124,12 +128,36 @@ int s_shown_art_idx = -1;
 struct Pi8DecoderState {
     uint16_t w;
     uint16_t h;
+#if defined(PERCH_HAS_EXT_ASSETS) && PERCH_HAS_EXT_ASSETS
+    uint8_t slot;
+    uint16_t pal[256];
+    uint8_t idx_strip[kArtW * kPi8StripRows];
+#else
     const uint16_t *pal;
     const uint8_t *px;
+#endif
     lv_draw_buf_t draw_buf;
     alignas(4) uint16_t strip[kArtW * kPi8StripRows];
 };
 
+#if defined(PERCH_HAS_EXT_ASSETS) && PERCH_HAS_EXT_ASSETS
+uint8_t s_ext_art_sentinel[PERCH_BED_COUNT][12];
+
+bool pi8_parse_ext(const lv_image_dsc_t *img, uint8_t &slot, uint16_t &w, uint16_t &h) {
+    if (!img || !img->data || img->data_size != 12u) return false;
+    const uint8_t *d = img->data;
+    if (d[0] != 'P' || d[1] != 'R' || d[2] != 'E' || d[3] != 0) return false;
+    slot = d[4];
+    if (slot >= PERCH_BED_COUNT) return false;
+    uint8_t hdr[8];
+    if (!perch_res_read(slot, 0, hdr, sizeof(hdr))) return false;
+    if (hdr[0] != 'P' || hdr[1] != 'I' || hdr[2] != '8' || hdr[3] != 0) return false;
+    w = static_cast<uint16_t>(hdr[4] | (hdr[5] << 8));
+    h = static_cast<uint16_t>(hdr[6] | (hdr[7] << 8));
+    if (w == 0 || w > kArtW || h == 0) return false;
+    return perch_res_size(slot) >= 520u + static_cast<size_t>(w) * h;
+}
+#else
 bool pi8_parse(const lv_image_dsc_t *img, uint16_t &w, uint16_t &h,
                const uint16_t *&pal, const uint8_t *&px) {
     if (!img || !img->data || img->data_size < 520u) return false;
@@ -143,15 +171,23 @@ bool pi8_parse(const lv_image_dsc_t *img, uint16_t &w, uint16_t &h,
     px = d + 520;
     return true;
 }
+#endif
 
 lv_result_t pi8_info_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc, lv_image_header_t *header) {
     if (dsc->src_type != LV_IMAGE_SRC_VARIABLE) return LV_RESULT_INVALID;
     uint16_t w = 0, h = 0;
+#if defined(PERCH_HAS_EXT_ASSETS) && PERCH_HAS_EXT_ASSETS
+    uint8_t slot = 0;
+    if (!pi8_parse_ext(static_cast<const lv_image_dsc_t *>(dsc->src), slot, w, h)) {
+        return LV_RESULT_INVALID;
+    }
+#else
     const uint16_t *pal = nullptr;
     const uint8_t *px = nullptr;
     if (!pi8_parse(static_cast<const lv_image_dsc_t *>(dsc->src), w, h, pal, px)) {
         return LV_RESULT_INVALID;
     }
+#endif
     header->cf = LV_COLOR_FORMAT_RGB565;
     header->w = w;
     header->h = h;
@@ -162,6 +198,21 @@ lv_result_t pi8_info_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc, lv_im
 lv_result_t pi8_open_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc) {
     if (dsc->src_type != LV_IMAGE_SRC_VARIABLE) return LV_RESULT_INVALID;
     uint16_t w = 0, h = 0;
+#if defined(PERCH_HAS_EXT_ASSETS) && PERCH_HAS_EXT_ASSETS
+    uint8_t slot = 0;
+    if (!pi8_parse_ext(static_cast<const lv_image_dsc_t *>(dsc->src), slot, w, h)) {
+        return LV_RESULT_INVALID;
+    }
+    auto *st = static_cast<Pi8DecoderState *>(lv_malloc_zeroed(sizeof(Pi8DecoderState)));
+    if (!st) return LV_RESULT_INVALID;
+    if (!perch_res_read(slot, 8, st->pal, sizeof(st->pal))) {
+        lv_free(st);
+        return LV_RESULT_INVALID;
+    }
+    st->slot = slot;
+    st->w = w;
+    st->h = h;
+#else
     const uint16_t *pal = nullptr;
     const uint8_t *px = nullptr;
     if (!pi8_parse(static_cast<const lv_image_dsc_t *>(dsc->src), w, h, pal, px)) {
@@ -173,6 +224,7 @@ lv_result_t pi8_open_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc) {
     st->h = h;
     st->pal = pal;
     st->px = px;
+#endif
     dsc->user_data = st;
     dsc->decoded = nullptr;
     return LV_RESULT_OK;
@@ -196,6 +248,20 @@ lv_result_t pi8_get_area_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc,
 
     const uint16_t *pal = st->pal;
     const int32_t w = st->w;
+#if defined(PERCH_HAS_EXT_ASSETS) && PERCH_HAS_EXT_ASSETS
+    const uint32_t byte_off = 520u + static_cast<uint32_t>(y_start * w);
+    const size_t byte_len = static_cast<size_t>(rows * w);
+    if (!perch_res_read(st->slot, byte_off, st->idx_strip, byte_len)) {
+        return LV_RESULT_INVALID;
+    }
+    for (int32_t r = 0; r < rows; ++r) {
+        const uint8_t *src = st->idx_strip + r * w;
+        uint16_t *dst = st->strip + r * w;
+        for (int32_t x = 0; x < w; ++x) {
+            dst[x] = pal[src[x]];
+        }
+    }
+#else
     for (int32_t r = 0; r < rows; ++r) {
         const uint8_t *src = st->px + (y_start + r) * w;
         uint16_t *dst = st->strip + r * w;
@@ -203,6 +269,7 @@ lv_result_t pi8_get_area_cb(lv_image_decoder_t *, lv_image_decoder_dsc_t *dsc,
             dst[x] = pal[src[x]];
         }
     }
+#endif
 
     decoded_area->x1 = 0;
     decoded_area->x2 = w - 1;
@@ -237,6 +304,25 @@ void init_art_descriptors() {
     lv_image_decoder_set_get_area_cb(dec, pi8_get_area_cb);
     lv_image_decoder_set_close_cb(dec, pi8_close_cb);
 
+#if defined(PERCH_HAS_EXT_ASSETS) && PERCH_HAS_EXT_ASSETS
+    perch_res_init();
+    for (int i = 0; i < PERCH_BED_COUNT; ++i) {
+        s_ext_art_sentinel[i][0] = 'P';
+        s_ext_art_sentinel[i][1] = 'R';
+        s_ext_art_sentinel[i][2] = 'E';
+        s_ext_art_sentinel[i][3] = 0;
+        s_ext_art_sentinel[i][4] = static_cast<uint8_t>(PERCH_RES_SLOT_ART_BASE + i);
+        s_art_dsc[i] = {};
+        s_art_dsc[i].header.magic = LV_IMAGE_HEADER_MAGIC;
+        s_art_dsc[i].header.cf = LV_COLOR_FORMAT_RAW;
+        s_art_dsc[i].header.flags = 0;
+        s_art_dsc[i].header.w = kArtW;
+        s_art_dsc[i].header.h = kArtH;
+        s_art_dsc[i].header.stride = kArtW * 2;
+        s_art_dsc[i].data_size = sizeof(s_ext_art_sentinel[i]);
+        s_art_dsc[i].data = s_ext_art_sentinel[i];
+    }
+#else
     struct Blob { const uint8_t *start; const uint8_t *end; };
     const Blob blobs[PERCH_BED_COUNT] = {
         {_binary_scene_rain_pi8_start,   _binary_scene_rain_pi8_end},
@@ -257,6 +343,7 @@ void init_art_descriptors() {
         s_art_dsc[i].data_size = static_cast<uint32_t>(blobs[i].end - blobs[i].start);
         s_art_dsc[i].data = blobs[i].start;
     }
+#endif
     s_art_inited = true;
 }
 

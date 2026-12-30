@@ -29,6 +29,9 @@ extern "C" int passport_perch_plugin_register(int base_app_id);
 #if defined(CONFIG_PASSPORT_PLUGIN_NEWS) && CONFIG_PASSPORT_PLUGIN_NEWS
 extern "C" int passport_news_plugin_register(int base_app_id);
 #endif
+#if defined(CONFIG_PASSPORT_PLUGIN_BYD) && CONFIG_PASSPORT_PLUGIN_BYD
+extern "C" int passport_byd_plugin_register(int base_app_id);
+#endif
 
 namespace {
 
@@ -110,5 +113,8 @@ void passport_plugin_host_init(void) {
 #endif
 #if defined(CONFIG_PASSPORT_PLUGIN_NEWS) && CONFIG_PASSPORT_PLUGIN_NEWS
     passport_news_plugin_register(APP_ID_PLUGIN_BASE);
+#endif
+#if defined(CONFIG_PASSPORT_PLUGIN_BYD) && CONFIG_PASSPORT_PLUGIN_BYD
+    passport_byd_plugin_register(APP_ID_PLUGIN_BASE);
 #endif
 }
