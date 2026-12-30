@@ -188,4 +188,54 @@ if [ -f components/passport_perch/tests/test_perch_synth.cc ]; then
         -lm -o "$test_dir/perch-synth"
     "$test_dir/perch-synth"
 fi
+if [ -d components/passport_civ/tests ]; then
+    python3 components/passport_civ/tests/test_civ_pack.py
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -Icomponents/passport_civ/src \
+        components/passport_civ/tests/test_civ_keys.c \
+        components/passport_civ/src/civ_keys.c -o "$test_dir/civ-keys"
+    "$test_dir/civ-keys"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -Icomponents/passport_civ/src \
+        components/passport_civ/tests/test_civ_nhole.c \
+        components/passport_civ/src/civ_nhole.c -o "$test_dir/civ-nhole"
+    "$test_dir/civ-nhole"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+        -Icomponents/passport_civ/src \
+        components/passport_civ/tests/test_civ_protocol.c \
+        components/passport_civ/src/civ_protocol.c -o "$test_dir/civ-protocol"
+    "$test_dir/civ-protocol"
+    civ_mbedtls="${MBEDTLS_DIR:-/opt/esp-idf/components/mbedtls/mbedtls}"
+    if [ ! -f "$civ_mbedtls/library/aes.c" ] && [ -f ../passport-os-fmo/.lume/toolchain/mbedtls/library/aes.c ]; then
+        civ_mbedtls="../passport-os-fmo/.lume/toolchain/mbedtls"
+    elif [ ! -f "$civ_mbedtls/library/aes.c" ] && [ -f ../.lume/toolchain/mbedtls/library/aes.c ]; then
+        civ_mbedtls="../.lume/toolchain/mbedtls"
+    fi
+    if [ -f "$civ_mbedtls/library/aes.c" ]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -DMBEDTLS_CONFIG_FILE='"civ_mbedtls_config.h"' \
+            -Icomponents/passport_civ/src -Icomponents/passport_civ/tests -I"$civ_mbedtls/include" \
+            components/passport_civ/tests/test_civ_blob_store.c \
+            components/passport_civ/src/civ_blob_store.c \
+            components/passport_civ/src/civ_keys.c \
+            "$civ_mbedtls/library/sha256.c" \
+            "$civ_mbedtls/library/platform_util.c" \
+            -lz -o "$test_dir/civ-blob-store"
+        "$test_dir/civ-blob-store"
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -DMBEDTLS_CONFIG_FILE='"civ_mbedtls_config.h"' \
+            -Icomponents/passport_civ/src -Icomponents/passport_civ/tests -I"$civ_mbedtls/include" \
+            components/passport_civ/tests/test_civ_crypto.c \
+            components/passport_civ/src/civ_crypto.c \
+            components/passport_civ/src/civ_keys.c \
+            "$civ_mbedtls/library/aes.c" \
+            "$civ_mbedtls/library/sha256.c" \
+            "$civ_mbedtls/library/md.c" \
+            "$civ_mbedtls/library/platform_util.c" \
+            -o "$test_dir/civ-crypto"
+        "$test_dir/civ-crypto"
+    else
+        echo "NOTE: mbedtls source not found; run test_civ_blob_store.c and test_civ_crypto.c via Lume/CI"
+    fi
+fi
 echo "Host regression tests: PASS"

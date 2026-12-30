@@ -20,6 +20,9 @@
 #if defined(CONFIG_PASSPORT_PLUGIN_FMO) && CONFIG_PASSPORT_PLUGIN_FMO
 extern "C" int passport_fmo_plugin_register(int base_app_id);
 #endif
+#if defined(CONFIG_PASSPORT_PLUGIN_CIV_AUTOLOADER) && CONFIG_PASSPORT_PLUGIN_CIV_AUTOLOADER
+extern "C" int passport_civ_plugin_register(int base_app_id);
+#endif
 #if defined(CONFIG_PASSPORT_PLUGIN_PERCH) && CONFIG_PASSPORT_PLUGIN_PERCH
 extern "C" int passport_perch_plugin_register(int base_app_id);
 #endif
@@ -98,6 +101,9 @@ void passport_plugin_host_init(void) {
     passport_plugin_set_host(&s_host);
 #if defined(CONFIG_PASSPORT_PLUGIN_FMO) && CONFIG_PASSPORT_PLUGIN_FMO
     passport_fmo_plugin_register(APP_ID_PLUGIN_BASE);
+#endif
+#if defined(CONFIG_PASSPORT_PLUGIN_CIV_AUTOLOADER) && CONFIG_PASSPORT_PLUGIN_CIV_AUTOLOADER
+    passport_civ_plugin_register(APP_ID_PLUGIN_BASE);
 #endif
 #if defined(CONFIG_PASSPORT_PLUGIN_PERCH) && CONFIG_PASSPORT_PLUGIN_PERCH
     passport_perch_plugin_register(APP_ID_PLUGIN_BASE);
