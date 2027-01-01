@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Civ7 载入配置 · AI 护照</title>
+<style>
+:root{--bg:#f2f3ee;--card:#fff;--ink:#16241c;--muted:#6b756d;--line:#e3e6de;--field:#f6f7f3;--accent:#1f5c3f;--tint:#e6efe6;--err:#a12c23;--r:14px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI","Microsoft YaHei",sans-serif}
+.shell{max-width:480px;margin:auto;padding:18px 14px 36px}
+h1{font-size:24px;margin:4px 0 4px}
+.sub{color:var(--muted);font-size:13px;margin:0 0 14px}
+.card{background:var(--card);border-radius:var(--r);padding:14px 16px;margin:12px 0;box-shadow:0 1px 0 rgba(22,36,28,.05)}
+.card h2{font-size:15px;margin:0 0 8px;display:flex;align-items:center;justify-content:space-between}
+.badge{font-size:12px;padding:2px 8px;border-radius:999px;background:var(--tint);color:var(--accent);font-weight:600}
+.badge.warn{background:#fae9e7;color:var(--err)}
+.meta{font-size:12.5px;color:var(--muted);margin:4px 0 10px;line-height:1.6;overflow-wrap:anywhere}
+button,.btn{display:block;width:100%;min-height:44px;border:0;border-radius:10px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer;margin-top:8px}
+button.sec{background:var(--tint);color:var(--accent)}
+button.danger{background:#fae9e7;color:var(--err)}
+button:disabled{opacity:.5;cursor:default}
+input[type=file]{display:block;width:100%;padding:8px;background:var(--field);border-radius:10px;border:1px solid var(--line);font:inherit;font-size:13px}
+input[type=text]{display:block;width:100%;padding:8px 10px;margin-top:6px;background:var(--field);border-radius:10px;border:1px solid var(--line);font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
+.row{display:flex;gap:8px}.row button{margin-top:8px}
+.msg{font-size:13px;margin:8px 0 0;min-height:18px;color:var(--accent);overflow-wrap:anywhere}
+.msg.err{color:var(--err)}
+.note{font-size:12px;color:var(--muted);text-align:center;margin-top:16px}
+</style>
+</head>
+<body>
+<div class="shell">
+  <h1>Civ7 载入配置</h1>
+  <p class="sub">Civilization VII LDN 本地无线引导 · 每次注入前自动全量校验</p>
+
+  <div class="card">
+    <h2>Switch 密钥 (prod.keys) <span id="kbadge" class="badge warn">未配置</span></h2>
+    <div id="kmeta" class="meta">仅提取 4 项 LDN 密钥并写入用户 NVS 分区，不固化到固件中。</div>
+    <input id="kfile" type="file" accept=".keys,.txt,*/*">
+    <div class="row">
+      <button id="kupload">上传 prod.keys</button>
+      <button id="kclear" class="danger" style="max-width:110px">清除</button>
+    </div>
+    <div id="kmsg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>存档模板 (save-template) <span id="tbadge" class="badge">读取中</span></h2>
+    <div id="tmeta" class="meta">读取中...</div>
+    <input id="tfile" type="file" accept=".bin,.civb,*/*">
+    <input id="tsha" type="text" placeholder="可选：期望 SHA-256（64 位十六进制）" maxlength="64">
+    <button id="tupload" class="sec">校验并替换存档模板 (raw / civb / blob_tpl.bin)</button>
+    <div id="tmsg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>安装脚本 (persist-bootstrap) <span id="abadge" class="badge">读取中</span></h2>
+    <div id="ameta" class="meta">读取中...</div>
+    <input id="afile" type="file" accept=".js,.bin,.civb,*/*">
+    <input id="asha" type="text" placeholder="可选：期望 SHA-256（64 位十六进制）" maxlength="64">
+    <button id="aupload" class="sec">校验并替换安装脚本 (raw / civb / blob_apply.bin)</button>
+    <div id="amsg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>完整性校验与存储空间</h2>
+    <div id="smeta" class="meta">SPIFFS 剩余空间读取中...</div>
+    <button id="verify">立即校验文件完整性 (SHA-256 + CRC32 + 格式特征)</button>
+    <div id="vmsg" class="msg"></div>
+    <button id="reset" class="sec">清除自定义摘要/覆盖文件，恢复默认校验基准</button>
+    <div id="rmsg" class="msg"></div>
+  </div>
+
+  <p class="note">配置完成后返回设备打开 Civ7载入，在 Switch 2 创建本地无线大厅后按确定键启动。</p>
+</div>
+<script>
+(function () {
+  var qs = new URLSearchParams(location.search);
+  var T = qs.get('t') || ((document.cookie.match(/(?:^|;\s*)pt=(\d+)/) || [])[1]) || '';
+  function apiUrl(path) {
+    return path + (path.indexOf('?') >= 0 ? '&' : '?') + 't=' + encodeURIComponent(T);
+  }
+  function $(id) { return document.getElementById(id); }
+  function setMsg(id, text, isErr) {
+    var el = $(id);
+    el.textContent = text || '';
+    el.className = isErr ? 'msg err' : 'msg';
+  }
+  function fmtBytes(n) {
+    if (!n) return '0 B';
+    if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MiB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
+    return n + ' B';
+  }
+  function srcLabel(info) {
+    if (info.source === 'builtin') return '内置';
+    if (info.source === 'custom_raw') return info.custom_digest ? '自定义(RAW)' : '预置(/storage)';
+    if (info.source === 'custom_civb') return info.custom_digest ? '自定义(CIVB)' : '预置(/storage)';
+    return '缺失';
+  }
+  function fmtInfo(info) {
+    var sha = info.expected_sha256 ? info.expected_sha256.slice(0, 16) + '...' : '未知';
+    return fmtBytes(info.raw_bytes) + ' · ' + info.chunks + ' 分片 · 基准SHA ' + sha;
+  }
+  function refresh() {
+    fetch(apiUrl('/api/civ/status'), {cache: 'no-store'})
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.error) { setMsg('kmsg', '鉴权失败或设备未就绪: ' + d.error, true); return; }
+        $('kbadge').textContent = d.keys_ready ? '已就绪' : '未配置';
+        $('kbadge').className = d.keys_ready ? 'badge' : 'badge warn';
+        $('kmeta').textContent = d.keys_ready
+          ? ('已保存于 NVS (CRC ' + d.keys_crc + ') · 不随固件公开分发')
+          : '仅提取 4 项 LDN 密钥并写入用户 NVS 分区，不固化到固件中。';
+        $('tbadge').textContent = srcLabel(d.tpl);
+        $('tbadge').className = d.tpl.source === 'missing' ? 'badge warn' : 'badge';
+        $('tmeta').textContent = fmtInfo(d.tpl);
+        $('abadge').textContent = srcLabel(d.apply);
+        $('abadge').className = d.apply.source === 'missing' ? 'badge warn' : 'badge';
+        $('ameta').textContent = fmtInfo(d.apply);
+        $('smeta').textContent = '用户分区 /storage 可用: ' + fmtBytes(d.storage_free)
+          + ' / ' + fmtBytes(d.storage_total)
+          + (d.has_builtin ? ' · 固件内含默认备份' : ' · 预置文件位于 /storage');
+      })
+      .catch(function (e) { setMsg('kmsg', '读取状态失败: ' + e.message, true); });
+  }
+  function maybeDecodeUpstreamBlob(buf) {
+    var u8 = new Uint8Array(buf);
+    if (u8.length >= 8) {
+      var len = (u8[0]) | (u8[1] << 8) | (u8[2] << 16) | ((u8[3] << 24) >>> 0);
+      if (len > 0 && len + 4 === u8.length && (len % 4) === 0) {
+        var ascii = true;
+        for (var i = 4; i < Math.min(u8.length, 68); i++) {
+          var c = u8[i];
+          var ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                   (c >= 48 && c <= 57) || c === 43 || c === 47 || c === 61;
+          if (!ok) { ascii = false; break; }
+        }
+        if (ascii) {
+          var b64 = new TextDecoder('ascii').decode(u8.subarray(4));
+          var bin = atob(b64);
+          var out = new Uint8Array(bin.length);
+          for (var j = 0; j < bin.length; j++) out[j] = bin.charCodeAt(j);
+          return out.buffer;
+        }
+      }
+    }
+    return buf;
+  }
+  function uploadBlob(kind, inputId, shaId, msgId, btnId) {
+    var file = $(inputId).files[0];
+    if (!file) { setMsg(msgId, '请先选择文件', true); return; }
+    var sha = ($(shaId).value || '').trim().toLowerCase();
+    if (sha && !/^[0-9a-f]{64}$/.test(sha)) {
+      setMsg(msgId, 'SHA-256 必须为 64 位十六进制字符', true);
+      return;
+    }
+    $(btnId).disabled = true;
+    setMsg(msgId, '上传并全量校验中...');
+    file.arrayBuffer().then(function (buf) {
+      var payload = maybeDecodeUpstreamBlob(buf);
+      var url = '/api/civ/blob?kind=' + kind + (sha ? ('&sha256=' + sha) : '');
+      return fetch(apiUrl(url), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/octet-stream'},
+        body: payload
+      });
+    }).then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.ok) {
+          var s = d.sha256 ? (' · SHA ' + d.sha256.slice(0, 12) + '...') : '';
+          setMsg(msgId, '校验通过并已替换 (' + fmtBytes(d.raw_bytes) + ', ' + d.chunks + ' 分片' + s + ')');
+          refresh();
+        } else {
+          setMsg(msgId, '已拒绝: ' + (d.error || 'unknown') + (d.detail ? (' (' + d.detail + ')') : ''), true);
+        }
+      })
+      .catch(function (e) { setMsg(msgId, '网络错误: ' + e.message, true); })
+      .finally(function () { $(btnId).disabled = false; });
+  }
+  $('kupload').onclick = function () {
+    var file = $('kfile').files[0];
+    if (!file) { setMsg('kmsg', '请先选择 prod.keys 文件', true); return; }
+    $('kupload').disabled = true;
+    setMsg('kmsg', '校验并上传中...');
+    file.text().then(function (txt) {
+      return fetch(apiUrl('/api/civ/keys'), {
+        method: 'POST',
+        headers: {'Content-Type': 'text/plain'},
+        body: txt
+      });
+    }).then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.ok) { setMsg('kmsg', '密钥已保存 (CRC ' + d.keys_crc + ')'); refresh(); }
+        else { setMsg('kmsg', '密钥无效: ' + (d.error || 'unknown'), true); }
+      })
+      .catch(function (e) { setMsg('kmsg', '上传失败: ' + e.message, true); })
+      .finally(function () { $('kupload').disabled = false; });
+  };
+  $('kclear').onclick = function () {
+    fetch(apiUrl('/api/civ/keys/clear'), {method: 'POST'})
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        setMsg('kmsg', d.ok ? '已清除 NVS 中的密钥' : '清除失败', !d.ok);
+        refresh();
+      });
+  };
+  $('tupload').onclick = function () { uploadBlob('tpl', 'tfile', 'tsha', 'tmsg', 'tupload'); };
+  $('aupload').onclick = function () { uploadBlob('apply', 'afile', 'asha', 'amsg', 'aupload'); };
+  $('verify').onclick = function () {
+    $('verify').disabled = true;
+    setMsg('vmsg', '正在执行全量 SHA-256 校验...');
+    fetch(apiUrl('/api/civ/verify'), {method: 'POST'})
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.ok) {
+          setMsg('vmsg', '全部通过！TPL=' + d.tpl.sha256.slice(0, 12) + '... JS=' + d.apply.sha256.slice(0, 12) + '...');
+        } else {
+          var parts = [];
+          if (d.tpl && !d.tpl.ok) parts.push('TPL:' + d.tpl.error);
+          if (d.apply && !d.apply.ok) parts.push('JS:' + d.apply.error);
+          setMsg('vmsg', '校验失败: ' + parts.join(', '), true);
+        }
+      })
+      .catch(function (e) { setMsg('vmsg', '校验请求失败: ' + e.message, true); })
+      .finally(function () { $('verify').disabled = false; });
+  };
+  $('reset').onclick = function () {
+    fetch(apiUrl('/api/civ/reset'), {method: 'POST'})
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        setMsg('rmsg', d.ok ? '已恢复默认校验基准' : '恢复失败', !d.ok);
+        refresh();
+      });
+  };
+  refresh();
+})();
+</script>
+</body>
+</html>

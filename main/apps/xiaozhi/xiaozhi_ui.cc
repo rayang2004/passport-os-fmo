@@ -85,21 +85,17 @@ face::Activity face_activity(State state) {
 
 face::Palette face_palette() {
     const ui_theme_t theme = ui_theme_get();
-    const bool classic = theme == UI_THEME_CLASSIC;
     face::Palette p{};
     p.shell = UI_SURFACE;
     p.edge = UI_BORDER;
-    // The light theme gets a dark visor so the eyes still glow.
-    p.screen = theme == UI_THEME_PLAYFUL ? UI_TEXT : UI_BG;
+    p.screen = UI_BG;
     p.eye = s_face_state == State::Error ? UI_DANGER : UI_ACCENT;
-    p.glint = classic ? UI_TEXT : 0xFFFFFF;
-    p.blush = classic ? UI_ACCENT : theme == UI_THEME_NEON ? UI_SECONDARY : UI_DANGER;
-    p.tear = classic ? UI_TEXT : (theme == UI_THEME_PLAYFUL || theme == UI_THEME_STUDIO) ? UI_SECONDARY : 0x8FC7EF;
+    p.glint = 0xFFFFFF;
+    p.blush = theme == UI_THEME_NEON ? UI_SECONDARY : UI_DANGER;
+    p.tear = UI_SECONDARY;
     p.warn = UI_WARNING;
-    if (theme == UI_THEME_STUDIO) {
-        p.wave_mid = UI_SECONDARY;
-        p.wave_alt = UI_SUCCESS;
-    }
+    p.wave_mid = UI_SECONDARY;
+    p.wave_alt = UI_SUCCESS;
     return p;
 }
 

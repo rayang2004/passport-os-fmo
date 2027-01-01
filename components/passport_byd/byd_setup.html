@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BYD 蓝牙车控配置</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px}
+  .wrap{max-width:480px;margin:0 auto}
+  h1{font-size:20px;margin:0 0 8px;color:#38bdf8}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:14px;margin-bottom:12px}
+  label{display:block;font-size:13px;color:#94a3b8;margin:8px 0 4px}
+  input,select,textarea{width:100%;box-sizing:border-box;background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:8px;padding:8px 10px;font-size:14px}
+  button{background:#0284c7;color:#fff;border:0;border-radius:8px;padding:9px 14px;font-size:14px;margin-top:10px;cursor:pointer}
+  button.sec{background:#475569}
+  button.danger{background:#b91c1c}
+  .row{display:flex;gap:8px;flex-wrap:wrap}
+  .muted{font-size:12px;color:#94a3b8}
+  #msg{font-size:13px;color:#7dd3fc;min-height:18px;margin:6px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>BYD 蓝牙车控配置</h1>
+  <p class="muted">随身按需 BLE 控制（不驻留后台扫描，与 Civ7 LDN 互不冲突）。密钥仅存本机 NVS。</p>
+  <div class="card">
+    <div id="status">读取中...</div>
+    <div class="row">
+      <select id="family" style="flex:1">
+        <option value="auto">自动（优先 DK，否则老钥匙）</option>
+        <option value="legacy">强制 Legacy 老钥匙</option>
+        <option value="dk">强制 DK 新钥匙</option>
+      </select>
+      <button onclick="saveSel()">切换</button>
+    </div>
+    <div id="msg"></div>
+  </div>
+
+  <div class="card">
+    <strong>导入 DK 新钥匙</strong>
+    <label>车机 MAC (AA:BB:CC:DD:EE:FF)</label>
+    <input id="dkMac" placeholder="AA:BB:CC:DD:EE:FF">
+    <div class="row">
+      <div style="flex:1"><label>地址类型</label><select id="dkAt"><option value="0">Public (0)</option><option value="1">Random (1)</option></select></div>
+      <div style="flex:1"><label>keySlot</label><input id="dkSlot" type="number" min="0" max="255" value="0"></div>
+      <div style="flex:1"><label>protocol</label><input id="dkVer" type="number" min="0" max="255" value="1"></div>
+    </div>
+    <label>dk 十六进制密钥 (最多 32 字节 / 64 hex)</label>
+    <input id="dkHex" placeholder="64 位或 32 位十六进制">
+    <div class="row">
+      <button onclick="saveDk()">保存并启用 DK</button>
+      <button class="danger" onclick="clearFam('dk')">清除 DK</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <strong>导入 Legacy 老钥匙</strong>
+    <label>车机 MAC (AA:BB:CC:DD:EE:FF)</label>
+    <input id="legMac" placeholder="AA:BB:CC:DD:EE:FF">
+    <div class="row">
+      <div style="flex:1"><label>地址类型</label><select id="legAt"><option value="0">Public (0)</option><option value="1">Random (1)</option></select></div>
+      <div style="flex:2"><label>11 位手机号 (uid11)</label><input id="legUid" maxlength="11" placeholder="13800138000"></div>
+    </div>
+    <label>28 位十六进制密码 (pwd14)</label>
+    <input id="legPwd" placeholder="28 位 hex">
+    <div class="row">
+      <button onclick="saveLeg()">保存并启用老钥匙</button>
+      <button class="danger" onclick="clearFam('legacy')">清除老钥匙</button>
+    </div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+function say(t) { $('msg').textContent = t; }
+async function refresh() {
+  const r = await fetch('/api/byd/status');
+  const d = await r.json();
+  $('family').value = d.selection || 'auto';
+  $('status').innerHTML =
+    '当前启用: <b>' + d.active.toUpperCase() + '</b><br>' +
+    'DK: ' + (d.dkConfigured ? d.dkMac + ' (slot=' + d.dkSlot + ', len=' + d.dkLen + ')' : '未配置') + '<br>' +
+    'Legacy: ' + (d.legacyConfigured ? d.legacyMac : '未配置');
+}
+async function postJson(url, obj) {
+  const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(obj)});
+  const d = await r.json();
+  say(d.ok ? '已保存' : ('失败: ' + (d.error || r.status)));
+  refresh();
+}
+function saveSel() { postJson('/api/byd/select', {family: $('family').value}); }
+function saveDk() {
+  postJson('/api/byd/dk', {
+    carMac: $('dkMac').value.trim(),
+    carAddrType: Number($('dkAt').value),
+    keySlot: Number($('dkSlot').value),
+    protocol: Number($('dkVer').value),
+    dk: $('dkHex').value.trim(),
+    activate: true
+  });
+}
+function saveLeg() {
+  postJson('/api/byd/legacy', {
+    carMac: $('legMac').value.trim(),
+    carAddrType: Number($('legAt').value),
+    uid11: $('legUid').value.trim(),
+    pwd14: $('legPwd').value.trim(),
+    activate: true
+  });
+}
+function clearFam(f) { postJson('/api/byd/clear', {family: f}); }
+refresh();
+</script>
+</body>
+</html>

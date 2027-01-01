@@ -37,7 +37,7 @@ constexpr size_t kRowCount = 9;
 uint8_t s_volume = 80;
 uint8_t s_brightness = 80;
 uint16_t s_timeout = 60;
-ui_theme_t s_theme = UI_THEME_CLASSIC;
+ui_theme_t s_theme = UI_THEME_NEON;
 size_t s_selected = 0;
 bool s_volume_editing = false;
 lv_obj_t *s_screen;
@@ -325,7 +325,7 @@ void settings_on_key(uint8_t btn, app_btn_event_t event, uint16_t) {
                 s_volume = 80;
                 s_brightness = 80;
                 s_timeout = 60;
-                s_theme = UI_THEME_CLASSIC;
+                s_theme = UI_THEME_NEON;
                 ui_sfx_set_enabled(true);
                 rebuild = true;
                 break;
@@ -373,7 +373,7 @@ void settings_bootstrap(void) {
         nvs_get_u8(handle, "volume", &s_volume);
         nvs_get_u8(handle, "brightness", &s_brightness);
         nvs_get_u16(handle, "timeout", &s_timeout);
-        uint8_t theme = static_cast<uint8_t>(UI_THEME_CLASSIC);
+        uint8_t theme = static_cast<uint8_t>(UI_THEME_NEON);
         uint8_t key_sound = 1;
         if (nvs_get_u8(handle, "key_sound", &key_sound) == ESP_OK)
             ui_sfx_set_enabled(key_sound != 0);

@@ -6,6 +6,7 @@
 #   bash build.sh clean    先清掉 CMake 缓存再全量编译（换 IDF 版本或路径变了才需要）
 #   bash build.sh release  用官网发布配置独立构建官方 Jollybot 版并校验
 #   bash build.sh diag     内存诊断版(堆任务追踪 + 申请峰值),输出到 build-diag,不可发布
+#   bash build.sh civ      Civ-Autoloader 插件版(与 FMO 互斥,输出到 build-civ)
 #
 # ESP-IDF 路径按 IDF_DIR、IDF_PATH、常见安装位置依次查找；也可以在命令行显式指定:
 #   IDF_DIR=/path/to/esp-idf bash build.sh release
@@ -110,6 +111,17 @@ if [ "${1:-}" = "diag" ]; then
     "$IDF_PY" -B build-diag -DSDKCONFIG="$PROJECT_DIR/build-diag/sdkconfig" \
         -DIDF_TARGET=esp32c3 -DPASSPORT_PUBLIC_RELEASE=OFF \
         -DPASSPORT_MUSE_USE_JOLLYBOT=ON build
+    exit 0
+fi
+
+if [ "${1:-}" = "civ" ]; then
+    mkdir -p build-civ
+    cat sdkconfig.defaults sdkconfig.civ > build-civ/sdkconfig
+    "$IDF_PY" -B build-civ -DSDKCONFIG="$PROJECT_DIR/build-civ/sdkconfig" \
+        -DIDF_TARGET=esp32c3 -DPASSPORT_PUBLIC_RELEASE=ON \
+        -DPASSPORT_MUSE_USE_JOLLYBOT=OFF build \
+        merge-bin -o FoloToy-AI-Passport-full.bin || exit $?
+    python3 tools/verify_firmware.py build-civ || exit $?
     exit 0
 fi
 

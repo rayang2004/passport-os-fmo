@@ -1,0 +1,30 @@
+menu "Passport Civ-Autoloader Plugin"
+    config PASSPORT_PLUGIN_CIV_AUTOLOADER
+        bool "Enable Civ-Autoloader LDN installer plugin (mutually exclusive with FMO)"
+        depends on !PASSPORT_PLUGIN_FMO
+        default n
+        help
+            Build and register the Civ-Autoloader ESP32 LDN lobby installer
+            and N-Hole SoftAP/DNS/HTTP responder as a Passport OS plugin.
+            Mutually exclusive with CONFIG_PASSPORT_PLUGIN_FMO.
+            No prod.keys are embedded; users upload prod.keys via /civ.
+
+    config PASSPORT_CIV_EMBED_ASSETS
+        bool "Embed Civ7 save template and bootstrap inside factory partition"
+        depends on PASSPORT_PLUGIN_CIV_AUTOLOADER
+        default n
+        help
+            When disabled (default), civ_tpl.civb and civ_apply.civb are staged
+            into the 2 MiB /storage SPIFFS partition image on full flash so Perch
+            can coexist in the 4 MiB factory partition. Both files are verified
+            with SHA-256, CRC32, and magic/marker checks before every use.
+            When enabled, assets are embedded directly into factory .rodata.
+
+    config PASSPORT_CIV_HOLD_LOBBY
+        bool "Hold LDN lobby open after install for console log capture (debug)"
+        depends on PASSPORT_PLUGIN_CIV_AUTOLOADER
+        default n
+        help
+            Debug mode: stay associated to the LDN lobby after the installer
+            completes so console log lines continue arriving over UDP :9027.
+endmenu

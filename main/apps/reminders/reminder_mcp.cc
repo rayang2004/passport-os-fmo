@@ -53,6 +53,78 @@ bool rule_arg(const cJSON *args,int64_t due,RepeatRule *out) {
     if(weekday&&std::strcmp(s,"weekly"))return false;
     return make_rule(days,due,time_sync_tz_offset_sec(),out);
 }
+const char *action_name(ActionKind kind) {
+    switch(kind) {
+        case ActionKind::Soundscape: return "soundscape";
+        case ActionKind::Radio: return "radio";
+        case ActionKind::Music: return "music";
+        case ActionKind::Audiobook: return "audiobook";
+        case ActionKind::Podcast: return "podcast";
+        case ActionKind::News: return "news";
+        default: return "beep";
+    }
+}
+bool parse_action_args(const cJSON *args, bool *present, AlarmAction *out, const char **error) {
+    *present = false;
+    *out = {};
+    const auto *act = cJSON_GetObjectItemCaseSensitive(args, "action");
+    const auto *target = cJSON_GetObjectItemCaseSensitive(args, "action_target");
+    const auto *detail = cJSON_GetObjectItemCaseSensitive(args, "action_detail");
+    const auto *stop = cJSON_GetObjectItemCaseSensitive(args, "stop_after_minutes");
+    if (!act && !target && !detail && !stop) return true;
+    if (!act || !cJSON_IsString(act)) { *error = "请指定闹钟触发类型 action（beep/soundscape/radio/music/audiobook/podcast）"; return false; }
+    *present = true;
+    const char *a = act->valuestring;
+    const char *t = (target && cJSON_IsString(target)) ? target->valuestring : "";
+    if (target && !cJSON_IsString(target)) { *error = "action_target 必须是文字"; return false; }
+    if (detail && !cJSON_IsString(detail)) { *error = "action_detail 必须是文字"; return false; }
+    if (stop) {
+        if (!integer(stop, 1, 180)) { *error = "stop_after_minutes 必须为 1 到 180 分钟整数"; return false; }
+        out->stop_minutes = static_cast<uint16_t>(stop->valueint);
+    }
+    if (!std::strcmp(a, "beep")) {
+        out->kind = ActionKind::Beep;
+        return true;
+    } else if (!std::strcmp(a, "soundscape")) {
+        out->kind = ActionKind::Soundscape;
+        out->flags = 1;  // birds on by default
+        const char *sc = t[0] ? t : "forest";
+        if (!std::strcmp(sc, "forest_pure")) { sc = "forest"; out->flags = 0; }
+        else if (!std::strcmp(sc, "stream_pure")) { sc = "stream"; out->flags = 0; }
+        else if (!std::strcmp(sc, "rain_pure")) { sc = "rain"; out->flags = 0; }
+        else if (std::strcmp(sc, "forest") && std::strcmp(sc, "stream") && std::strcmp(sc, "rain") && std::strcmp(sc, "birds")) {
+            *error = "自然声景支持 forest/stream/rain/birds（或 forest_pure/stream_pure/rain_pure）";
+            return false;
+        }
+        std::strncpy(out->arg1, sc, sizeof(out->arg1) - 1);
+    } else if (!std::strcmp(a, "radio")) {
+        out->kind = ActionKind::Radio;
+        std::strncpy(out->arg1, t[0] ? t : "北京", sizeof(out->arg1) - 1);
+        if (detail) std::strncpy(out->arg2, detail->valuestring, sizeof(out->arg2) - 1);
+    } else if (!std::strcmp(a, "music")) {
+        out->kind = ActionKind::Music;
+        if (!t[0] || !std::strcmp(t, "daily")) out->flags = 0;
+        else if (!std::strcmp(t, "favorites")) out->flags = 1;
+        else if (!std::strncmp(t, "playlist:", 9) && t[9]) { out->flags = 2; std::strncpy(out->arg1, t + 9, sizeof(out->arg1) - 1); }
+        else { out->flags = 3; std::strncpy(out->arg1, t, sizeof(out->arg1) - 1); }
+    } else if (!std::strcmp(a, "audiobook")) {
+        out->kind = ActionKind::Audiobook;
+        if (!t[0] || !std::strcmp(t, "resume")) out->flags = 0;
+        else if (!std::strcmp(t, "hot")) out->flags = 1;
+        else { out->flags = 2; std::strncpy(out->arg1, t, sizeof(out->arg1) - 1); }
+    } else if (!std::strcmp(a, "podcast")) {
+        out->kind = ActionKind::Podcast;
+        if (!t[0] || !std::strcmp(t, "recommended")) out->flags = 0;
+        else if (!std::strcmp(t, "hot")) out->flags = 1;
+        else { out->flags = 2; std::strncpy(out->arg1, t, sizeof(out->arg1) - 1); }
+    } else if (!std::strcmp(a, "news")) {
+        out->kind = ActionKind::News;
+    } else {
+        *error = "不支持的闹钟触发类型";
+        return false;
+    }
+    return true;
+}
 void record_json(cJSON *v,const Record &r) {
     const int offset=r.repeat.days?r.repeat.utc_offset_minutes*60:time_sync_tz_offset_sec();
     char when[32];format_local(r.due,offset,when,sizeof(when));
@@ -63,14 +135,21 @@ void record_json(cJSON *v,const Record &r) {
     cJSON_AddNumberToObject(v,"utc_offset_minutes",offset/60);
     if(r.repeat.days&&r.repeat.days!=127&&r.repeat.days!=31)for(unsigned i=0;i<7;++i)
         if(r.repeat.days==(1u<<i))cJSON_AddNumberToObject(v,"weekday",i+1);
+    AlarmAction act{};
+    if(get_action(r.id,&act) && act.kind!=ActionKind::Beep) {
+        cJSON_AddStringToObject(v,"action",action_name(act.kind));
+        if(act.arg1[0]) cJSON_AddStringToObject(v,"action_target",act.arg1);
+        if(act.arg2[0]) cJSON_AddStringToObject(v,"action_detail",act.arg2);
+        if(act.stop_minutes) cJSON_AddNumberToObject(v,"stop_after_minutes",act.stop_minutes);
+    }
 }
 const char *const tools[]={
 R"({"name":"self.reminder.get_context","description":"Get the physical device's current local date/time, UTC offset and clock readiness. MUST call before resolving tomorrow, tonight, weekdays or absolute dates. Do not guess current time.","inputSchema":{"type":"object","properties":{}}})",
-R"({"name":"self.reminder.create","description":"Save a timed reminder after an explicit request. Use exactly one of delay_seconds or due_local. Call get_context before resolving dates. repeat defaults once; daily, weekdays (Mon-Fri, no holiday calendar), weekly require due_local for the FIRST future occurrence matching the rule. weekly also requires weekday 1=Mon..7=Sun. Completion/missed recurring occurrences advance to the next date, keeping one record. Schedule uses the creation UTC offset. Clarify ambiguous dates. Only confirm saved=true and actual returned time/rule. Device must stay powered; no audio stored. Untimed notes belong in checklist tools.","inputSchema":{"type":"object","properties":{"title":{"type":"string","description":"At most 95 UTF-8 bytes, about 30 Chinese characters"},"delay_seconds":{"type":"integer","minimum":5,"maximum":31622400},"due_local":{"type":"string"},"repeat":{"type":"string","enum":["once","daily","weekdays","weekly"]},"weekday":{"type":"integer","minimum":1,"maximum":7}},"required":["title"]}})",
+R"({"name":"self.reminder.create","description":"Save a timed reminder or alarm after an explicit request. Use exactly one of delay_seconds or due_local. Call get_context before resolving dates. repeat defaults once; daily, weekdays (Mon-Fri), weekly require due_local for the FIRST future occurrence matching the rule (weekly also requires weekday 1=Mon..7=Sun). Optional action triggers media instead of beep when due: soundscape (action_target=forest/stream/rain/birds or forest_pure/stream_pure/rain_pure), radio (action_target=city, optional action_detail=station), music (action_target=daily/favorites/playlist:<name>/song query), audiobook (action_target=resume/hot/book title), podcast (action_target=recommended/hot/show name). Online media falls back to local forest soundscape if Wi-Fi is offline. Optional stop_after_minutes (1..180) auto-stops later. Deep-sleep RTC wakes the device for due alarms. Only confirm saved=true and actual returned time/rule.","inputSchema":{"type":"object","properties":{"title":{"type":"string","description":"At most 95 UTF-8 bytes, about 30 Chinese characters"},"delay_seconds":{"type":"integer","minimum":5,"maximum":31622400},"due_local":{"type":"string"},"repeat":{"type":"string","enum":["once","daily","weekdays","weekly"]},"weekday":{"type":"integer","minimum":1,"maximum":7},"action":{"type":"string","enum":["beep","soundscape","radio","music","audiobook","podcast","news"]},"action_target":{"type":"string","maxLength":40},"action_detail":{"type":"string","maxLength":20},"stop_after_minutes":{"type":"integer","minimum":1,"maximum":180}},"required":["title"]}})",
 R"({"name":"self.reminder.list","description":"List saved text reminders, five per page. Use before deleting or completing by id. Follow next_offset to read more.","inputSchema":{"type":"object","properties":{"offset":{"type":"integer","minimum":0,"maximum":20}}}})",
 R"({"name":"self.reminder.complete","description":"Complete one occurrence after explicit request. Read list first; use id and its due_unix as expected_due. expected_due is REQUIRED for repeating reminders and prevents completing the next occurrence on retry. Repeating reminders advance to next date; one-time reminders become done. Never guess IDs/timestamps.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"expected_due":{"type":"integer"}},"required":["id"]}})",
 R"({"name":"self.reminder.delete","description":"Delete a reminder only on explicit request. For repeating reminders this cancels the WHOLE recurring schedule, not only today; clarify if ambiguous. Read list for id first.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1}},"required":["id"]}})",
-R"({"name":"self.reminder.update","description":"Modify an existing reminder in place; do not delete/recreate. Read list for id and get_context before resolving time. Omitted fields stay unchanged. title edits text. due_local changes next time and the recurring local time; changing repeat or weekly weekday requires both repeat and a matching FIRST future due_local (weekly also weekday). repeat once turns off repetition. No relative delay parameter: resolve to due_local. Ask which reminder if ambiguous; only confirm saved=true.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"title":{"type":"string"},"due_local":{"type":"string"},"repeat":{"type":"string","enum":["once","daily","weekdays","weekly"]},"weekday":{"type":"integer","minimum":1,"maximum":7}},"required":["id"]}})"
+R"({"name":"self.reminder.update","description":"Modify an existing reminder/alarm in place; do not delete/recreate. Read list for id and get_context before resolving time. Omitted fields stay unchanged. title edits text. due_local changes next time and recurring local time; changing repeat or weekly weekday requires both repeat and a matching FIRST future due_local (weekly also weekday). Optional action/action_target/action_detail/stop_after_minutes changes what plays when due (beep/soundscape/radio/music/audiobook/podcast). Only confirm saved=true.","inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"title":{"type":"string"},"due_local":{"type":"string"},"repeat":{"type":"string","enum":["once","daily","weekdays","weekly"]},"weekday":{"type":"integer","minimum":1,"maximum":7},"action":{"type":"string","enum":["beep","soundscape","radio","music","audiobook","podcast","news"]},"action_target":{"type":"string","maxLength":40},"action_detail":{"type":"string","maxLength":20},"stop_after_minutes":{"type":"integer","minimum":1,"maximum":180}},"required":["id"]}})"
 };
 }
 std::string mcp_result(const char *method,const char *json,bool *rpc_error,uint64_t token) {
@@ -112,7 +191,7 @@ std::string mcp_result(const char *method,const char *json,bool *rpc_error,uint6
         cJSON_AddNumberToObject(value.get(),"utc_offset_minutes",time_sync_tz_offset_sec()/60);
         cJSON_AddNumberToObject(value.get(),"capacity",kCapacity);
     }else if(!std::strcmp(tool,"self.reminder.create")) {
-        if(!fields(args,{"title","delay_seconds","due_local","repeat","weekday"}))return fail("存在无效或重复的提醒参数");
+        if(!fields(args,{"title","delay_seconds","due_local","repeat","weekday","action","action_target","action_detail","stop_after_minutes"}))return fail("存在无效或重复的提醒参数");
         const auto *title=cJSON_GetObjectItem(args,"title");
         const auto *delay=cJSON_GetObjectItem(args,"delay_seconds");
         const auto *local=cJSON_GetObjectItem(args,"due_local");
@@ -122,21 +201,27 @@ std::string mcp_result(const char *method,const char *json,bool *rpc_error,uint6
         else if(!cJSON_IsString(local)||!parse_local(local->valuestring,time_sync_tz_offset_sec(),&due))return fail("日期格式错误，请使用设备本地 YYYY-MM-DD HH:MM");
         RepeatRule rule{};
         if(!rule_arg(args,due,&rule)||(rule.days&&delay))return fail("重复提醒需匹配规则的未来首次日期；每周需指定周几，工作日为周一至周五");
-        uint32_t id=0;const char *error=nullptr;
+        bool has_action=false;AlarmAction act{};const char *error=nullptr;
+        if(!parse_action_args(args,&has_action,&act,&error))return fail(error);
+        uint32_t id=0;
         if(!create_repeating(title->valuestring,due,rule,&id,&error))return fail(error);
+        if(has_action && !set_action(id,act,&error))return fail(error);
         Record saved{};if(!get(id,&saved))return fail("保存结果读取失败，请查询提醒列表");
         cJSON_AddBoolToObject(value.get(),"saved",true);record_json(value.get(),saved);
     }else if(!std::strcmp(tool,"self.reminder.update")) {
-        if(!fields(args,{"id","title","due_local","repeat","weekday"}))return fail("存在无效或重复的修改参数");
+        if(!fields(args,{"id","title","due_local","repeat","weekday","action","action_target","action_detail","stop_after_minutes"}))return fail("存在无效或重复的修改参数");
         const auto *id=cJSON_GetObjectItemCaseSensitive(args,"id"),*title=cJSON_GetObjectItemCaseSensitive(args,"title");
         const auto *local=cJSON_GetObjectItemCaseSensitive(args,"due_local"),*repeat=cJSON_GetObjectItemCaseSensitive(args,"repeat");
         const auto *weekday=cJSON_GetObjectItemCaseSensitive(args,"weekday");
-        if(!integer(id,1,UINT32_MAX)||(!title&&!local&&!repeat)||(title&&!cJSON_IsString(title))||(weekday&&!repeat))return fail("请提供有效编号及要修改的内容或时间");
+        bool has_action=false;AlarmAction act{};const char *error=nullptr;
+        if(!parse_action_args(args,&has_action,&act,&error))return fail(error);
+        if(!integer(id,1,UINT32_MAX)||(!title&&!local&&!repeat&&!has_action)||(title&&!cJSON_IsString(title))||(weekday&&!repeat))return fail("请提供有效编号及要修改的内容、时间或动作");
         int64_t due=0;
         if((repeat&&!local)||(local&&(!cJSON_IsString(local)||!parse_local(local->valuestring,time_sync_tz_offset_sec(),&due))))return fail("请提供有效的未来首次提醒日期");
         RepeatRule rule{};if(repeat&&!rule_arg(args,due,&rule))return fail("重复规则与首次提醒日期不一致");
-        const char *error=nullptr;const uint32_t number=static_cast<uint32_t>(id->valuedouble);
-        if(!update(number,title?title->valuestring:nullptr,due,repeat?&rule:nullptr,&error))return fail(error);
+        const uint32_t number=static_cast<uint32_t>(id->valuedouble);
+        if((title||due||repeat) && !update(number,title?title->valuestring:nullptr,due,repeat?&rule:nullptr,&error))return fail(error);
+        if(has_action && !set_action(number,act,&error))return fail(error);
         Record saved{};if(!get(number,&saved))return fail("请查询确认修改结果");
         cJSON_AddBoolToObject(value.get(),"saved",true);record_json(value.get(),saved);
     }else if(!std::strcmp(tool,"self.reminder.list")) {

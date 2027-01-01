@@ -20,6 +20,9 @@ const passport_app_t *app_registry_get_by_id(passport_app_id_t id);
 
 // 获取当前处于前台激活的应用 ID
 passport_app_id_t app_registry_get_active(void);
+// True when the active foreground app owns long OK (e.g., PTT) and must not
+// trigger global Back or long-OK power-off.
+bool app_registry_active_owns_long_ok(void);
 // True while another navigation is already retiring or starting an app.
 bool app_registry_switch_pending(void);
 
@@ -52,6 +55,10 @@ void app_registry_log_display_state(void);
 void app_registry_keep_awake(void);
 // Caller holds LVGL lock. Wake without switching apps; false during handoff.
 bool app_registry_wake_for_notice(void);
+// Plugin voice break-in lifecycle hooks: hold display awake during break-in and
+// blank 5 s after break-in ends without resetting the global screen timeout.
+void app_registry_on_breakin_begin(void);
+void app_registry_on_breakin_end(void);
 // Caller holds LVGL lock. Never wait for the lifecycle lock or seize audio.
 bool app_registry_sound_notice(void);
 

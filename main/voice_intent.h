@@ -16,6 +16,7 @@ enum class Source : uint8_t {
     None, Favorites, Daily, Playlist, Search, Radio,
     PodcastSearch, PodcastHot, PodcastRecommended,
     AudiobookSearch, AudiobookHot, AudiobookResume,
+    Soundscape,
 };
 
 constexpr size_t kNameBytes = 64;
@@ -30,6 +31,7 @@ struct Request {
     Source source = Source::None;
     bool shuffle = false;
     bool podcast_latest = false;
+    bool soundscape_birds = true;  // Soundscape: true = bed+birds, false = pure bed
     uint16_t stop_minutes = 0;  // pause playback after this long; 0 = never
     uint64_t song_id = 0;       // Search: start from this result
     char name[kNameBytes] = {};      // playlist name, search keywords or radio city

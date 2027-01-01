@@ -1,6 +1,7 @@
 #include "launcher/launcher.h"
 #include "launcher/timer_resume.h"
 #include "launcher/app_registry.h"
+#include "launcher/plugin_host.h"
 #include "launcher/ok_gesture.h"
 #include "boot_chime.h"
 #include "ui_sfx.h"
@@ -24,7 +25,9 @@
 #include "device_control.h"
 #include "apps/lists/list_service.h"
 #include "esp_log.h"
+#if defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE
 #include "passport_muse.h"
+#endif
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
@@ -185,9 +188,9 @@ static void button_task(void *arg) {
             power_stage = 0;
         }
 
-        // Hold OK: 2 s shows "keep holding", 5 s powers off. The 0.8 s long
-        // press has already gone back one level by then, which is harmless.
-        if (stable == BSP_BTN_OK && power_stage < 2) {
+        // Hold OK: 2 s shows "keep holding", 5 s powers off. Skip while an
+        // active plugin owns long OK (e.g., PTT).
+        if (stable == BSP_BTN_OK && power_stage < 2 && !app_registry_active_owns_long_ok()) {
             const TickType_t held = xTaskGetTickCount() - pressed_at;
             const uint8_t stage = held >= pdMS_TO_TICKS(5000) ? 2 : held >= pdMS_TO_TICKS(2000) ? 1 : 0;
             if (stage > power_stage) {
@@ -210,9 +213,15 @@ static void button_task(void *arg) {
 
         ok_gesture.poll(esp_timer_get_time(), app_registry_get_active(), emit);
 
-        // Keep short taps detectable while the panel is off: three 50 ms
-        // samples would otherwise miss a normal 80-100 ms waking press.
-        vTaskDelay(pdMS_TO_TICKS(20));
+        // Two-stage screen-off ADC sampling: poll at 20 Hz (50 ms) while the panel
+        // is off and no button/gesture is active; switch immediately to 12 ms on
+        // the first voltage drop so an 80 ms waking tap still collects 3 debounce
+        // samples without missed presses, and keep 20 ms while held or resolving OK.
+        const uint32_t poll_ms =
+            (app_registry_screen_is_on() || stable >= 0 || ok_gesture.pending())
+                ? 20
+                : (candidate >= 0 ? 12 : 50);
+        vTaskDelay(pdMS_TO_TICKS(poll_ms));
     }
 }
 
@@ -223,10 +232,11 @@ static void input_task(void *arg) {
         // Keys and serial commands arrive through the queue and wake this task at
         // once. The timeout only paces the polls below: use 20 ms while Xiaozhi or
         // a voice/cooperative switch is active so MCP handovers do not wait on a
-        // 100 ms tick, 100 ms for normal foreground, and 500 ms while asleep/idle.
+        // 100 ms tick, 100 ms while the screen is lit or an alarm rings, and 500 ms
+        // whenever the screen is off (including during background media playback).
         const bool fast = app_registry_switch_pending() || device_control::pending() ||
                           (app_registry_get_active() == APP_ID_XIAOZHI && !app_registry_background_idle());
-        const bool prompt = fast || !app_registry_background_idle() || reminders::alarm_active();
+        const bool prompt = fast || app_registry_screen_is_on() || reminders::alarm_active();
         if (xQueueReceive(s_key_queue, &msg, pdMS_TO_TICKS(fast ? 20 : prompt ? 100 : 500)) == pdTRUE) {
             dispatch_input_message(msg);
         }
@@ -344,12 +354,14 @@ static void handle_serial_command(int c) {
         app_registry_switch_to(APP_ID_SOUND_JUMP);
     } else if (c == 't') {
         app_registry_switch_to(APP_ID_POMODORO);
+#if defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE
     } else if (c == 'm') {
         app_registry_switch_to(APP_ID_MUSE);
     } else if (c == 'M') {
         if (app_registry_get_active() == APP_ID_MUSE) passport_muse_diagnostic_ble_cycle();
     } else if (c == '?') {
         passport_muse_log_diagnostics();
+#endif
     } else if (c >= '1' && c <= '9') {
         int target_id = c - '0';
         ESP_LOGI(TAG, "[SerialCmd] Direct switch to App ID %d", target_id);
@@ -369,8 +381,9 @@ static void serial_cmd_task(void *arg) {
             key_post_wait(msg);
         }
         // The console is non-blocking: every poll is a wake-up. Drain the buffer
-        // above, then poll at 4 Hz while the screen is off and nothing streams.
-        vTaskDelay(pdMS_TO_TICKS(app_registry_background_idle() ? 250 : 50));
+        // above, then poll at 4 Hz whenever the screen is off (including during
+        // background audio playback) instead of waking CPU 20 times/second.
+        vTaskDelay(pdMS_TO_TICKS(!app_registry_screen_is_on() ? 250 : 50));
     }
 }
 
@@ -434,7 +447,8 @@ extern "C" void app_main(void) {
     // 仅初始化 ADC 采样硬件，不启动有死锁风险的 timer 回调
     ESP_ERROR_CHECK(bsp_button_init(nullptr, nullptr));
 
-    // 3. 初始化 Launcher 与应用注册表 (仅载入启动器，不预加载子 App)
+    // 3. 初始化插件宿主、Launcher 与应用注册表 (仅载入启动器，不预加载子 App)
+    passport_plugin_host_init();
     app_registry_init();
     // 磷光开机动画(~0.9s,与开机音同步);不再提前初始化/加载 Launcher ——
     // 旧路径会先闪一两帧应用页再跳首页。抽屉首次进入时才会自建界面。

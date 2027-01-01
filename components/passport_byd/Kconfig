@@ -1,0 +1,11 @@
+menu "Passport BYD Vehicle Control Plugin"
+    config PASSPORT_PLUGIN_BYD
+        bool "Enable handheld BYD BLE vehicle control plugin (Legacy + DK)"
+        default n
+        depends on BT_ENABLED && BT_NIMBLE_ENABLED
+        help
+            Build and register the handheld BYD BLE-only vehicle control plugin.
+            NimBLE is initialized on demand only while the plugin is open and
+            torn down completely on exit (zero background scanning or radio
+            conflict with Civ-Autoloader LDN).
+endmenu

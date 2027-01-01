@@ -255,8 +255,7 @@ void build_dog(lv_obj_t *parent) {
     s_dog_tongue = px_block(s_dog, kTongueX, kTongueYBase + kMouthMinH, 5, 2, kTongue, 1);
 
     // 9. 狗叫冒泡气泡标签 (显示在头顶上方)
-    s_bark_lbl = px_label(parent, "", &buddy_font_16,
-        ui_theme_get() == UI_THEME_PLAYFUL ? UI_WARNING : 0xFFE066, LV_TEXT_ALIGN_LEFT);
+    s_bark_lbl = px_label(parent, "", &buddy_font_16, 0xFFE066, LV_TEXT_ALIGN_LEFT);
     lv_obj_set_pos(s_bark_lbl, GC_BIRD_X + GC_BIRD_W + 2, 134);
 }
 

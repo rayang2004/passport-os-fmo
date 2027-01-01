@@ -1,4 +1,9 @@
 #include "launcher/app_registry.h"
+#include "passport_plugin.h"
+#ifdef ESP_PLATFORM
+#include "launcher/audio_focus.h"
+#include "apps/radio/radio_player.h"
+#endif
 #include "launcher/timer_resume.h"
 #include "bsp_memory.h"
 #include "bsp_memory.h"
@@ -58,22 +63,79 @@ const passport_app_t *s_apps[] = {
     &g_xiaozhi_app,
     &g_radio_app,
     &g_netease_app,
+#if !defined(ESP_PLATFORM) || (defined(CONFIG_PASSPORT_APP_PODCAST) && CONFIG_PASSPORT_APP_PODCAST)
     &g_podcast_app,
+#endif
+#if !defined(ESP_PLATFORM) || (defined(CONFIG_PASSPORT_APP_AUDIOBOOK) && CONFIG_PASSPORT_APP_AUDIOBOOK)
     &g_audiobook_app,
+#endif
     &g_voice_app,
+#if !defined(ESP_PLATFORM) || (defined(CONFIG_PASSPORT_APP_MUSE) && CONFIG_PASSPORT_APP_MUSE)
     &g_muse_app,
+#endif
     &g_pomodoro_app,
     &g_stopwatch_app,
     &g_reminders_app,
     &g_lists_app,
+#if !defined(ESP_PLATFORM) || (defined(CONFIG_PASSPORT_APP_GAMES) && CONFIG_PASSPORT_APP_GAMES)
     &g_tetris_app,
     &g_game_app,
     &g_sound_jump_app,
+#endif
     &g_settings_app,   // 设置放最后(应用惯用收尾位置)
 };
 
-constexpr size_t kAppCount = sizeof(s_apps) / sizeof(s_apps[0]);
+constexpr size_t kBuiltinAppCount = sizeof(s_apps) / sizeof(s_apps[0]);
+passport_app_t s_plugin_wrappers[PASSPORT_MAX_PLUGINS]{};
+const passport_app_t *s_active_apps[kBuiltinAppCount + PASSPORT_MAX_PLUGINS]{};
+size_t s_app_count = 0;
+
+void plugin_on_key_dispatch(passport_app_id_t id, uint8_t btn, app_btn_event_t event, uint16_t mv) {
+    const passport_plugin_t *p = passport_plugin_find_by_app_id(id);
+    if (p && p->on_key) p->on_key(btn, static_cast<uint8_t>(event), mv);
+}
+template <int Slot>
+void plugin_on_key_slot(uint8_t btn, app_btn_event_t event, uint16_t mv) {
+    plugin_on_key_dispatch(static_cast<passport_app_id_t>(APP_ID_PLUGIN_BASE + Slot), btn, event, mv);
+}
+using OnKeyFn = void (*)(uint8_t, app_btn_event_t, uint16_t);
+constexpr OnKeyFn kPluginKeyTrampolines[PASSPORT_MAX_PLUGINS] = {
+    plugin_on_key_slot<0>, plugin_on_key_slot<1>, plugin_on_key_slot<2>, plugin_on_key_slot<3>
+};
+
+void build_app_list() {
+    s_app_count = 0;
+    // Place built-in apps except Settings first, then registered plugins, then Settings last.
+    for (size_t i = 0; i + 1 < kBuiltinAppCount; ++i) {
+        s_active_apps[s_app_count++] = s_apps[i];
+    }
+    const size_t pcount = passport_plugin_count();
+    for (size_t i = 0; i < pcount && i < PASSPORT_MAX_PLUGINS; ++i) {
+        int app_id = -1;
+        const passport_plugin_t *p = passport_plugin_at(i, &app_id);
+        if (!p || app_id < APP_ID_PLUGIN_BASE || app_id >= APP_ID_PLUGIN_MAX) continue;
+        const int slot = app_id - APP_ID_PLUGIN_BASE;
+        passport_app_t &w = s_plugin_wrappers[slot];
+        w.id = static_cast<passport_app_id_t>(app_id);
+        w.name = p->name;
+        w.en_name = p->en_name;
+        w.desc = p->desc;
+        w.tag = p->tag;
+        w.theme_color = p->theme_color;
+        w.init = p->init;
+        w.start = p->start;
+        w.stop = p->stop;
+        w.on_key = kPluginKeyTrampolines[slot];
+        w.prepare_stop = p->prepare_stop;
+        w.on_back = p->on_back;
+        s_active_apps[s_app_count++] = &w;
+    }
+    s_active_apps[s_app_count++] = s_apps[kBuiltinAppCount - 1]; // Settings last
+}
 bool feedback_allowed(passport_app_id_t id) {
+#ifdef ESP_PLATFORM
+    if (audio_focus::background_active()) return false;
+#endif
     return id == APP_ID_HOME || id == APP_ID_LAUNCHER || id == APP_ID_SETTINGS ||
            id == APP_ID_WIFI || id == APP_ID_STOPWATCH || id == APP_ID_POMODORO || id == APP_ID_TETRIS || id == APP_ID_REMINDERS || id == APP_ID_LISTS;
 }
@@ -105,6 +167,13 @@ struct SwitchGuard {
 // 桌面/首页/设置等待机前台放宽到 MAX modem sleep(下行延迟可到 ~1s,对
 // 天气/SNTP/上传服务无感),是待机电流的最大单项优化。
 WifiPowerSaveLevel power_save_level_for(passport_app_id_t id) {
+#ifdef ESP_PLATFORM
+    if (audio_focus::background_active()) return WifiPowerSaveLevel::BALANCED;
+#endif
+    if (const passport_plugin_t *p = passport_plugin_find_by_app_id(id)) {
+        return (p->caps & PASSPORT_PLUGIN_CAP_BALANCED_WIFI)
+            ? WifiPowerSaveLevel::BALANCED : WifiPowerSaveLevel::LOW_POWER;
+    }
     switch (id) {
         case APP_ID_RADIO:
         case APP_ID_PODCAST:
@@ -137,6 +206,10 @@ struct HeapNeed {
 // 小智最大单块 12 KiB(任务栈);2026-11-07 实测(设备工具、提醒、清单后)会话峰值约 58 KiB,
 // 会话内音乐搜索另有自身预检(24 KiB);Muse 工作任务栈 12 KiB 加 TLS 8 KiB。
 HeapNeed heap_need(passport_app_id_t id) {
+    if (const passport_plugin_t *p = passport_plugin_find_by_app_id(id)) {
+        if (p->caps & PASSPORT_PLUGIN_CAP_HEAVY_HEAP) return {p->heap_largest, p->heap_free};
+        return {0, 0};
+    }
     switch (id) {
         case APP_ID_PODCAST:
         case APP_ID_AUDIOBOOK:
@@ -157,6 +230,9 @@ bool s_heap_strained = false;
 bool s_fresh_heap = false;
 
 bool heavy_app(passport_app_id_t id) {
+    if (const passport_plugin_t *p = passport_plugin_find_by_app_id(id)) {
+        return (p->caps & PASSPORT_PLUGIN_CAP_HEAVY_HEAP) != 0;
+    }
     return id == APP_ID_RADIO || id == APP_ID_PODCAST || id == APP_ID_AUDIOBOOK ||
            id == APP_ID_NETEASE || id == APP_ID_XIAOZHI || id == APP_ID_MUSE;
 }
@@ -189,6 +265,14 @@ std::atomic<passport_app_id_t> s_pending_target{APP_ID_COUNT};
 esp_pm_lock_handle_t s_display_awake_lock = nullptr;
 std::atomic<int64_t> s_last_activity_us{0};
 std::atomic<uint16_t> s_screen_timeout_seconds{60};
+std::atomic<bool> s_breakin_holding{false};
+std::atomic<bool> s_breakin_woke_screen{false};
+std::atomic<int64_t> s_breakin_blank_at_us{0};
+constexpr int64_t kBreakinPostHoldUs = 5000000LL;
+#ifdef ESP_PLATFORM
+uint8_t s_paused_media_ticks = 0;
+bool s_media_wifi_lowered = false;
+#endif
 
 // 长按 OK 强制返回标志
 bool s_ok_long_triggered = false;
@@ -315,7 +399,12 @@ void show_clean_launch_notice(passport_app_id_t id) {
 } // namespace
 
 void app_registry_init(void) {
-    ESP_LOGI(TAG, "Initializing app registry with %u apps...", (unsigned)kAppCount);
+#ifdef ESP_PLATFORM
+    audio_focus::init();
+#endif
+    build_app_list();
+    ESP_LOGI(TAG, "Initializing app registry with %u apps (%u plugins)...",
+             (unsigned)s_app_count, (unsigned)passport_plugin_count());
     if (!s_switch_mutex) s_switch_mutex = xSemaphoreCreateRecursiveMutex();
     if (esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "display_on", &s_display_awake_lock) == ESP_OK)
         esp_pm_lock_acquire(s_display_awake_lock);
@@ -332,22 +421,25 @@ void app_registry_init(void) {
 }
 
 size_t app_registry_get_count(void) {
-    return kAppCount;
+    if (!s_app_count) build_app_list();
+    return s_app_count;
 }
 
 const passport_app_t *app_registry_get_by_index(size_t index) {
-    if (index >= kAppCount) return nullptr;
-    return s_apps[index];
+    if (!s_app_count) build_app_list();
+    if (index >= s_app_count) return nullptr;
+    return s_active_apps[index];
 }
 
 const passport_app_t *app_registry_get_by_id(passport_app_id_t id) {
+    if (!s_app_count) build_app_list();
     // 首页不在 s_apps 轮播列表里,但仍必须能被 switch_to() 直接寻址。
     // 少了这个特判,切回首页会因为找不到 app 实例而停在过渡屏(黑屏)。
     if (id == APP_ID_HOME) return &g_home_app;
     if (id == APP_ID_WIFI) return &g_wifi_app; // hidden system setup, never a launcher card
-    for (size_t i = 0; i < kAppCount; ++i) {
-        if (s_apps[i] && s_apps[i]->id == id) {
-            return s_apps[i];
+    for (size_t i = 0; i < s_app_count; ++i) {
+        if (s_active_apps[i] && s_active_apps[i]->id == id) {
+            return s_active_apps[i];
         }
     }
     return nullptr;
@@ -368,6 +460,11 @@ passport_app_id_t app_registry_take_clean_launch(void) {
 
 passport_app_id_t app_registry_get_active(void) {
     return s_active_id;
+}
+
+bool app_registry_active_owns_long_ok(void) {
+    const passport_plugin_t *p = passport_plugin_find_by_app_id(s_active_id.load());
+    return p && (p->caps & PASSPORT_PLUGIN_CAP_OWNS_LONG_OK) != 0;
 }
 
 bool app_registry_switch_pending(void) {
@@ -401,8 +498,14 @@ void app_registry_switch_to(passport_app_id_t id) {
 
     if (id != APP_ID_XIAOZHI) s_start_xiaozhi_conversation = false;
     const passport_app_t *current = app_registry_get_by_id(s_active_id);
+#ifdef ESP_PLATFORM
+    const bool focus_owns_leave = audio_focus::will_keep_background(s_active_id, id) ||
+                                  audio_focus::will_suspend_for_exclusive(s_active_id, id);
+#else
+    const bool focus_owns_leave = false;
+#endif
     if (boot_chime_busy() || (!feedback_allowed(id) && !ui_sfx_prepare_stop()) ||
-        (current && current->prepare_stop && !current->prepare_stop())) {
+        (!focus_owns_leave && current && current->prepare_stop && !current->prepare_stop())) {
         if (s_pending_target.exchange(id) == APP_ID_COUNT)
             ESP_LOGI(TAG, "Deferring switch until current worker releases resources");
         return;
@@ -420,16 +523,26 @@ void app_registry_switch_to(passport_app_id_t id) {
     }
     s_pending_target = APP_ID_COUNT;
 
-    // 1. 退出前一个 App 并清理资源
+    // 1. 退出前一个 App 并清理资源（若音频应用切往轻量前台，则仅分离 UI 保持后台播放）
     if (s_active_id != APP_ID_LAUNCHER) {
-        const passport_app_t *prev = app_registry_get_by_id(s_active_id);
-        if (prev && prev->stop) {
-            ESP_LOGI(TAG, "Stopping app: %s", prev->name);
-            prev->stop();
+        bool handled_by_focus = false;
+#ifdef ESP_PLATFORM
+        handled_by_focus = audio_focus::handle_leaving(s_active_id, id);
+#endif
+        if (!handled_by_focus) {
+            const passport_app_t *prev = app_registry_get_by_id(s_active_id);
+            if (prev && prev->stop) {
+                ESP_LOGI(TAG, "Stopping app: %s", prev->name);
+                prev->stop();
+            }
         }
     } else {
         launcher_ui_hide();
     }
+
+#ifdef ESP_PLATFORM
+    audio_focus::prepare_entering(id);
+#endif
 
     // Socket calls made by this long-lived caller lazily create a thread-local
     // semaphore. Once synchronous teardown has returned, no call is waiting on
@@ -448,31 +561,49 @@ void app_registry_switch_to(passport_app_id_t id) {
         s_heap_strained = true;
     }
     const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    if (!s_fresh_heap && needs_clean_launch(id, largest, free_heap)) clean_launch(id);
+#ifdef ESP_PLATFORM
+    const bool reattaching = audio_focus::will_reattach(id);
+#else
+    const bool reattaching = false;
+#endif
+    if (!reattaching && !s_fresh_heap && needs_clean_launch(id, largest, free_heap)) clean_launch(id);
     s_fresh_heap = false;
-    if (heavy_app(id)) s_failures_at_entry = bsp_memory_failures();
+    if (heavy_app(id) && !reattaching) s_failures_at_entry = bsp_memory_failures();
 
     bsp_memory_phase(next ? next->name : "launcher");
     s_active_id = id;
+#ifdef ESP_PLATFORM
+    s_paused_media_ticks = 0;
+    s_media_wifi_lowered = false;
+#endif
     // manager 未初始化时只记忆档位,StartStation 后自动生效(见 wifi_manager)
     WifiManager::GetInstance().SetPowerSaveLevel(power_save_level_for(id));
 
-    // 3. 启动新目标
+    // 3. 启动新目标（若返回正在后台播放的音频应用，则直接重新挂载 UI 无缝续听）
     if (id == APP_ID_LAUNCHER) {
         launcher_ui_show();
     } else if (next) {
-        ESP_LOGI(TAG, "Starting app: %s", next->name);
-        if (next->init && !s_initialized[id]) {
-            next->init();
-            s_initialized[id] = true;
+        bool reattached = false;
+#ifdef ESP_PLATFORM
+        reattached = audio_focus::try_reattach(id);
+#endif
+        if (!reattached) {
+            ESP_LOGI(TAG, "Starting app: %s", next->name);
+            if (next->init && !s_initialized[id]) {
+                next->init();
+                s_initialized[id] = true;
+            }
+            if (next->start) next->start();
         }
-        if (next->start) next->start();
     }
     if (id == APP_ID_XIAOZHI && s_start_xiaozhi_conversation) {
         s_start_xiaozhi_conversation = false;
         xiaozhi_app_request_conversation();
     }
     finish_screen_handoff();
+#ifdef ESP_PLATFORM
+    audio_focus::on_foreground_ready(id);
+#endif
     lwip_socket_thread_cleanup();
     ESP_LOGI(TAG, "Target ready: app=%d elapsed_ms=%lld free=%u", id,
              (long long)((esp_timer_get_time() - switch_started_us) / 1000),
@@ -518,7 +649,16 @@ void app_registry_dispatch_key(uint8_t btn, app_btn_event_t event, uint16_t mv) 
             bsp_display_power(true);
             bsp_display_backlight(100);
             s_screen_on.store(true, std::memory_order_release);
+            s_breakin_woke_screen.store(false, std::memory_order_release);
+            s_breakin_blank_at_us.store(0, std::memory_order_release);
             s_last_activity_us.store(now, std::memory_order_release);
+#ifdef ESP_PLATFORM
+            s_paused_media_ticks = 0;
+            if (s_media_wifi_lowered) {
+                s_media_wifi_lowered = false;
+                WifiManager::GetInstance().SetPowerSaveLevel(power_save_level_for(s_active_id.load()));
+            }
+#endif
             {
                 resume_target_refresh(lv_display_get_default());
                 lv_obj_t *scr = lv_screen_active();
@@ -531,6 +671,8 @@ void app_registry_dispatch_key(uint8_t btn, app_btn_event_t event, uint16_t mv) 
         }
     }
 
+    s_breakin_woke_screen.store(false, std::memory_order_release);
+    s_breakin_blank_at_us.store(0, std::memory_order_release);
     s_last_activity_us.store(now, std::memory_order_release);
 
     if (xiaozhi_shortcut) {
@@ -559,8 +701,11 @@ void app_registry_dispatch_key(uint8_t btn, app_btn_event_t event, uint16_t mv) 
 
     // 2. 全局拦截:长按 OK = 整机统一的"返回",沿层级上移:
     //    子应用 → 应用板块 → 首页。首页已是顶层,长按无动作。
-    //    Apps with internal pages may consume Back before the app-level exit.
-    if (btn == BSP_BTN_OK && event == BTN_EVT_LONG) {
+    //    Plugins with PASSPORT_PLUGIN_CAP_OWNS_LONG_OK (e.g., PTT) receive
+    //    BTN_EVT_LONG / BTN_EVT_LONG_UP / BTN_EVT_RELEASE directly.
+    const passport_plugin_t *active_plugin = passport_plugin_find_by_app_id(source);
+    const bool owns_long_ok = active_plugin && (active_plugin->caps & PASSPORT_PLUGIN_CAP_OWNS_LONG_OK);
+    if (btn == BSP_BTN_OK && event == BTN_EVT_LONG && !owns_long_ok) {
         const passport_app_t *app = app_registry_get_by_id(source);
         if (app && app->on_back) {
             s_ok_long_triggered = true;
@@ -626,6 +771,9 @@ void app_registry_dispatch_key(uint8_t btn, app_btn_event_t event, uint16_t mv) 
 }
 
 void app_registry_tick(void) {
+#ifdef ESP_PLATFORM
+    audio_focus::tick();
+#endif
     if (bsp_lvgl_lock(50)) {
         if (!s_building_target.load() && s_handoff_screen && lv_screen_active() != s_handoff_screen) {
             lv_obj_delete(s_handoff_screen);
@@ -636,20 +784,54 @@ void app_registry_tick(void) {
     }
 
     const uint16_t timeout = s_screen_timeout_seconds.load(std::memory_order_acquire);
-    if (!timeout || !s_screen_on.load(std::memory_order_acquire)) return;
+    if (!s_screen_on.load(std::memory_order_acquire)) {
+#ifdef ESP_PLATFORM
+        const passport_app_id_t fg = s_active_id.load(std::memory_order_acquire);
+        const bool media_fg = (fg == APP_ID_RADIO || fg == APP_ID_PODCAST ||
+                               fg == APP_ID_AUDIOBOOK || fg == APP_ID_NETEASE);
+        if (media_fg && !audio_focus::background_active() && !audio_focus::breakin_active()) {
+            const bool playing = (fg == APP_ID_NETEASE)
+                ? audio_focus::is_app_playing(APP_ID_NETEASE)
+                : radio_player_is_playing();
+            if (!playing) {
+                if (!s_media_wifi_lowered && ++s_paused_media_ticks >= 3) {
+                    s_media_wifi_lowered = true;
+                    ESP_LOGI(TAG, "Screen-off media app=%d paused; lowering Wi-Fi to LOW_POWER", (int)fg);
+                    WifiManager::GetInstance().SetPowerSaveLevel(WifiPowerSaveLevel::LOW_POWER);
+                }
+            } else {
+                s_paused_media_ticks = 0;
+                if (s_media_wifi_lowered) {
+                    s_media_wifi_lowered = false;
+                    WifiManager::GetInstance().SetPowerSaveLevel(WifiPowerSaveLevel::BALANCED);
+                }
+            }
+        }
+#endif
+        return;
+    }
+    if (!timeout || s_breakin_holding.load(std::memory_order_acquire)) return;
 
-    const int64_t now = esp_timer_get_time();
-    const int64_t last = s_last_activity_us.load(std::memory_order_acquire);
     const int64_t timeout_us = static_cast<int64_t>(timeout) * 1000000LL;
-    if (now - last >= timeout_us) {
+    const auto is_blank_due = [&](int64_t ts) -> bool {
+        const int64_t blank_at = s_breakin_blank_at_us.load(std::memory_order_acquire);
+        if (s_breakin_woke_screen.load(std::memory_order_acquire)) {
+            return blank_at > 0 && ts >= blank_at;
+        }
+        const int64_t last = s_last_activity_us.load(std::memory_order_acquire);
+        return (ts - last >= timeout_us) && (blank_at <= 0 || ts >= blank_at);
+    };
+
+    if (is_blank_due(esp_timer_get_time())) {
         // 持 LVGL 锁做息屏:与刷屏事务串行,避免 DISPOFF/SLPIN 插进 DMA 传输中间;
         // 睡眠期间顺手暂停 LVGL 刷新(往睡着的面板刷数据既费电又无意义)。
         if (bsp_lvgl_lock(200)) {
-            const int64_t latest = s_last_activity_us.load(std::memory_order_acquire);
-            if (esp_timer_get_time() - latest < timeout_us) {
+            if (s_breakin_holding.load(std::memory_order_acquire) || !is_blank_due(esp_timer_get_time())) {
                 bsp_lvgl_unlock();
                 return;
             }
+            const bool quick_blank = s_breakin_woke_screen.exchange(false, std::memory_order_acq_rel);
+            s_breakin_blank_at_us.store(0, std::memory_order_release);
             bsp_display_backlight(0);
             bsp_display_power(false); // DISPOFF+SLPIN 面板真睡眠,只关背光会有内容残影
             lv_timer_t *refr = lv_display_get_refr_timer(lv_display_get_default());
@@ -657,7 +839,11 @@ void app_registry_tick(void) {
             s_screen_on.store(false, std::memory_order_release);
             if (s_display_awake_lock) esp_pm_lock_release(s_display_awake_lock);
             bsp_lvgl_unlock();
-            ESP_LOGI(TAG, "Screen blanked after %u seconds", (unsigned)timeout);
+            if (quick_blank) {
+                ESP_LOGI(TAG, "Screen blanked 5s after voice break-in");
+            } else {
+                ESP_LOGI(TAG, "Screen blanked after %u seconds", (unsigned)timeout);
+            }
         }
     }
 }
@@ -665,6 +851,8 @@ void app_registry_tick(void) {
 void app_registry_keep_awake(void) {
     // 只续期不唤醒:屏幕已熄灭时刷新计时也无副作用(仍是熄灭态),
     // 下一次真正的按键依旧走"第一按仅唤醒"护栏。
+    s_breakin_woke_screen.store(false, std::memory_order_release);
+    s_breakin_blank_at_us.store(0, std::memory_order_release);
     s_last_activity_us.store(esp_timer_get_time(), std::memory_order_release);
 }
 
@@ -685,21 +873,48 @@ bool app_registry_wake_for_notice(void) {
     // app from the system monitor's small stack just to display a reminder.
     if (s_building_target.load() || s_pending_target.load() != APP_ID_COUNT ||
         s_handoff_screen || !lv_screen_active()) return false;
+    const bool breakin_notice = s_breakin_holding.load(std::memory_order_acquire);
     if (!s_screen_on.load(std::memory_order_acquire)) {
         if (s_display_awake_lock) esp_pm_lock_acquire(s_display_awake_lock);
         bsp_display_power(true);
         bsp_display_backlight(100);
         s_screen_on.store(true, std::memory_order_release);
+        if (breakin_notice) {
+            s_breakin_woke_screen.store(true, std::memory_order_release);
+        }
+#ifdef ESP_PLATFORM
+        s_paused_media_ticks = 0;
+        if (s_media_wifi_lowered) {
+            s_media_wifi_lowered = false;
+            WifiManager::GetInstance().SetPowerSaveLevel(power_save_level_for(s_active_id.load()));
+        }
+#endif
         resume_target_refresh(lv_display_get_default());
         lv_obj_invalidate(lv_screen_active());
         ESP_LOGI(TAG, "Screen woken for visual notice; foreground unchanged");
     }
-    s_last_activity_us.store(esp_timer_get_time(), std::memory_order_release);
+    if (!breakin_notice) {
+        s_breakin_woke_screen.store(false, std::memory_order_release);
+        s_breakin_blank_at_us.store(0, std::memory_order_release);
+        s_last_activity_us.store(esp_timer_get_time(), std::memory_order_release);
+    }
     return true;
+}
+
+void app_registry_on_breakin_begin(void) {
+    s_breakin_holding.store(true, std::memory_order_release);
+    s_breakin_blank_at_us.store(0, std::memory_order_release);
+}
+
+void app_registry_on_breakin_end(void) {
+    s_breakin_blank_at_us.store(esp_timer_get_time() + kBreakinPostHoldUs, std::memory_order_release);
+    s_breakin_holding.store(false, std::memory_order_release);
 }
 
 void app_registry_set_screen_timeout(uint16_t seconds) {
     s_screen_timeout_seconds.store(seconds, std::memory_order_release);
+    s_breakin_woke_screen.store(false, std::memory_order_release);
+    s_breakin_blank_at_us.store(0, std::memory_order_release);
     s_last_activity_us.store(esp_timer_get_time(), std::memory_order_release);
 }
 

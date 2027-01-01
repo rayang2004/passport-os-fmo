@@ -2,6 +2,9 @@
 #include "apps/app_base.h"
 #include "launcher/app_registry.h"
 #include "apps/voice/time_sync.h"
+#include "passport_plugin.h"
+#include "voice_intent.h"
+#include "wifi_manager.h"
 #include "bsp_audio.h"
 #include "bsp_display.h"
 #include "ui_sfx.h"
@@ -20,6 +23,7 @@
 namespace reminders {
 namespace {
 Record records[kCapacity]{};
+AlarmAction actions[kCapacity]{};
 StaticSemaphore_t mutex_storage;
 SemaphoreHandle_t mutex;
 uint32_t next_id=1;
@@ -36,6 +40,7 @@ passport_app_id_t return_app=APP_ID_COUNT;
 const char *alert_error=nullptr;
 struct Guard { Guard(){xSemaphoreTake(mutex,portMAX_DELAY);} ~Guard(){xSemaphoreGive(mutex);} };
 void key(unsigned index,char (&out)[8]) { std::snprintf(out,sizeof(out),"r%02u",index); }
+void action_key(unsigned index,char (&out)[8]) { std::snprintf(out,sizeof(out),"a%02u",index); }
 bool save(unsigned index,const Record &r,uint32_t next) {
     nvs_handle_t handle;
     if(!storage_ok || nvs_open("reminders_v1",NVS_READWRITE,&handle)!=ESP_OK) return false;
@@ -45,10 +50,92 @@ bool save(unsigned index,const Record &r,uint32_t next) {
     esp_err_t err=nvs_set_u32(handle,"next",next);
     if(err==ESP_OK) err=r.id?nvs_set_blob(handle,name,&r,sizeof(r)):nvs_erase_key(handle,name);
     if(err==ESP_ERR_NVS_NOT_FOUND && !r.id) err=ESP_OK;
+    if(err==ESP_OK && !r.id) {
+        char akey[8];action_key(index,akey);
+        esp_err_t aerr=nvs_erase_key(handle,akey);
+        if(aerr!=ESP_OK && aerr!=ESP_ERR_NVS_NOT_FOUND) err=aerr;
+    }
     if(err==ESP_OK) err=nvs_commit(handle);
     nvs_close(handle);
     if(err!=ESP_OK) {ESP_LOGW("reminders","Save failed: %s",esp_err_to_name(err));return false;}
-    records[index]=r;next_id=next;++rev;return true;
+    records[index]=r;
+    if(!r.id) actions[index]={};
+    next_id=next;++rev;return true;
+}
+bool save_action(unsigned index,const AlarmAction &act) {
+    nvs_handle_t handle;
+    if(!storage_ok || nvs_open("reminders_v1",NVS_READWRITE,&handle)!=ESP_OK) return false;
+    char akey[8];action_key(index,akey);
+    esp_err_t err=act.kind==ActionKind::Beep?nvs_erase_key(handle,akey):nvs_set_blob(handle,akey,&act,sizeof(act));
+    if(err==ESP_ERR_NVS_NOT_FOUND && act.kind==ActionKind::Beep) err=ESP_OK;
+    if(err==ESP_OK) err=nvs_commit(handle);
+    nvs_close(handle);
+    if(err!=ESP_OK) {ESP_LOGW("reminders","Save action failed: %s",esp_err_to_name(err));return false;}
+    actions[index]=act;++rev;return true;
+}
+bool trigger_media_alarm(const AlarmAction &act) {
+    using voice_intent::Source;
+    voice_intent::Request req{};
+    req.stop_minutes = act.stop_minutes;
+    const bool online_needed = act.kind == ActionKind::Radio || act.kind == ActionKind::Music ||
+                               act.kind == ActionKind::Audiobook || act.kind == ActionKind::Podcast ||
+                               act.kind == ActionKind::News;
+    ActionKind eff = act.kind;
+    if (online_needed && !WifiManager::GetInstance().IsConnected()) {
+        ESP_LOGW("reminders", "Alarm media offline; falling back to local soundscape");
+        eff = ActionKind::Soundscape;
+    }
+    if (eff == ActionKind::Soundscape) {
+        int pid = -1;
+        if (!passport_plugin_find_by_alias("perch", &pid) || pid < 0) return false;
+        req.app = static_cast<passport_app_id_t>(pid);
+        req.source = Source::Soundscape;
+        const bool fallback = (act.kind != ActionKind::Soundscape);
+        req.soundscape_birds = fallback ? true : ((act.flags & 1u) != 0);
+        std::strncpy(req.name, (!fallback && act.arg1[0]) ? act.arg1 : "forest", sizeof(req.name) - 1);
+        if (fallback && req.stop_minutes == 0) req.stop_minutes = 15;
+    } else if (eff == ActionKind::Radio) {
+        req.app = APP_ID_RADIO;
+        req.source = Source::Radio;
+        std::strncpy(req.name, act.arg1[0] ? act.arg1 : "北京", sizeof(req.name) - 1);
+        std::strncpy(req.detail, act.arg2, sizeof(req.detail) - 1);
+    } else if (eff == ActionKind::Music) {
+        req.app = APP_ID_NETEASE;
+        req.source = act.flags == 1 ? Source::Favorites :
+                     act.flags == 2 ? Source::Playlist :
+                     act.flags == 3 ? Source::Search : Source::Daily;
+        std::strncpy(req.name, act.arg1, sizeof(req.name) - 1);
+    } else if (eff == ActionKind::Audiobook) {
+        req.app = APP_ID_AUDIOBOOK;
+        req.source = act.flags == 1 ? Source::AudiobookHot :
+                     act.flags == 2 ? Source::AudiobookSearch : Source::AudiobookResume;
+        std::strncpy(req.name, act.arg1, sizeof(req.name) - 1);
+    } else if (eff == ActionKind::Podcast) {
+        req.app = APP_ID_PODCAST;
+        req.source = act.flags == 1 ? Source::PodcastHot :
+                     act.flags == 2 ? Source::PodcastSearch : Source::PodcastRecommended;
+        std::strncpy(req.name, act.arg1, sizeof(req.name) - 1);
+    } else if (eff == ActionKind::News) {
+        int pid = -1;
+        if (!passport_plugin_find_by_alias("news", &pid) || pid < 0) return false;
+        if (bsp_lvgl_lock(200)) {
+            app_registry_wake_for_notice();
+            bsp_lvgl_unlock();
+        }
+        ESP_LOGI("reminders", "Alarm news brief handover: app=%d", pid);
+        app_registry_switch_to(static_cast<passport_app_id_t>(pid));
+        return true;
+    } else {
+        return false;
+    }
+    if (bsp_lvgl_lock(200)) {
+        app_registry_wake_for_notice();
+        bsp_lvgl_unlock();
+    }
+    voice_intent::arm(req);
+    ESP_LOGI("reminders", "Alarm media handover: kind=%u app=%d", unsigned(eff), int(req.app));
+    app_registry_switch_to(req.app);
+    return true;
 }
 void finish_alert() {
     // Return only if the alarm still owns the foreground; a user shortcut
@@ -71,6 +158,12 @@ void initialize() {
         Record r{};size_t len=sizeof(r);char name[8];key(i,name);
         if(nvs_get_blob(handle,name,&r,&len)==ESP_OK && (len==sizeof(r)||len==kLegacyRecordBytes) && valid_record(r)) {
             records[i]=r;if(r.id>=next_id) next_id=r.id+1;
+            AlarmAction act{};size_t alen=sizeof(act);char akey[8];action_key(i,akey);
+            if(nvs_get_blob(handle,akey,&act,&alen)==ESP_OK && alen==sizeof(act)) {
+                act.arg1[sizeof(act.arg1)-1]='\0';
+                act.arg2[sizeof(act.arg2)-1]='\0';
+                actions[i]=act;
+            }
         }
     }
     nvs_close(handle);
@@ -90,6 +183,36 @@ bool get(uint32_t id,Record *out) {
     Guard g;
     for(const auto &r:records) if(id && r.id==id){*out=r;return true;}
     return false;
+}
+bool get_action(uint32_t id,AlarmAction *out) {
+    if(!mutex||!out) return false;
+    Guard g;
+    for(unsigned i=0;i<kCapacity;++i) if(id && records[i].id==id){*out=actions[i];return true;}
+    return false;
+}
+bool set_action(uint32_t id,const AlarmAction &act,const char **error) {
+    if(error) *error=nullptr;
+    if(!mutex||!storage_ok){if(error)*error="提醒存储不可用";return false;}
+    Guard g;
+    for(unsigned i=0;i<kCapacity;++i) if(id && records[i].id==id) {
+        AlarmAction clean=act;
+        clean.arg1[sizeof(clean.arg1)-1]='\0';
+        clean.arg2[sizeof(clean.arg2)-1]='\0';
+        if(!save_action(i,clean)){if(error)*error="闹钟动作保存失败，请重试";return false;}
+        return true;
+    }
+    if(error) *error="这条提醒已不存在";
+    return false;
+}
+int64_t next_due_unix() {
+    if(!mutex) return 0;
+    Guard g;
+    int64_t earliest=0;
+    for(const auto &r:records) {
+        if(!r.id || r.status!=Status::Pending) continue;
+        if(earliest==0 || r.due<earliest) earliest=r.due;
+    }
+    return earliest;
 }
 bool create(const char *title,int64_t due,uint32_t *id,const char **error) {
     return create_repeating(title,due,RepeatRule{},id,error);
@@ -238,6 +361,16 @@ void poll() {
         }
     }
     if(current.id) {
+        AlarmAction act{};
+        get_action(current.id,&act);
+        if(act.kind!=ActionKind::Beep) {
+            const char *err=nullptr;
+            change(current.id,false,0,&err);
+            if(trigger_media_alarm(act)) {
+                ESP_LOGI("reminders","Due id=%lu triggered media alarm kind=%u",(unsigned long)current.id,unsigned(act.kind));
+                return;
+            }
+        }
         active=current.id;active_due=current.due;began=mono;next_timeout_attempt=0;return_app=APP_ID_COUNT;next_sound=mono+5000000;sound=true;quiet=false;dismissed=false;alert_error=nullptr;
         ESP_LOGI("reminders","Due id=%lu",(unsigned long)current.id);
         show_alert(&current);

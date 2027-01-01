@@ -1,0 +1,18 @@
+menu "Passport Perch Plugin"
+    config PASSPORT_PLUGIN_PERCH
+        bool "Enable Perch bird-call synthesizer plugin (v1.0)"
+        default y
+        help
+            Build and register the Perch offline bird-call synthesizer plugin
+            (2,423 species, 16 kHz fixed-point harmonic/FM + formant synth,
+            chorus/solo scheduler, and 240x320 LVGL UI).
+
+    config PASSPORT_PERCH_EXT_ASSETS
+        bool "Store Perch .pi8/.pamb assets in external perch_res partition"
+        default n
+        depends on PASSPORT_PLUGIN_PERCH
+        help
+            Pack the 6 .pi8 scene images and 6 .pamb Opus ambient beds (~470 KB)
+            into the dedicated read-only perch_res data partition at 0x620000
+            (896 KB) instead of embedding them in the factory app partition.
+endmenu

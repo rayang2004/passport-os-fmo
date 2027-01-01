@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 
 #include <algorithm>
+#include <ctime>
 
 namespace {
 
@@ -53,6 +54,18 @@ void wake_pin_input() {
     gpio_deep_sleep_hold_en();
     wake_pin_input();
     esp_deep_sleep_enable_gpio_wakeup(1ULL << kWakePin, ESP_GPIO_WAKEUP_GPIO_LOW);
+    // Arm RTC timer wakeup for the next scheduled alarm unless the battery is empty.
+    if (bsp_battery_soc() > BATTERY_EMPTY_SOC && reminders::clock_ready()) {
+        const int64_t next_due = reminders::next_due_unix();
+        const int64_t now = time(nullptr);
+        if (next_due > now) {
+            int64_t delta_s = next_due - now;
+            if (delta_s > 20) delta_s -= 15;  // wake 15s early for Wi-Fi reconnect
+            if (delta_s > 30LL * 86400) delta_s = 30LL * 86400;
+            esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(delta_s) * 1000000ULL);
+            ESP_LOGI(kTag, "Armed RTC alarm wakeup in %lld s", (long long)delta_s);
+        }
+    }
     esp_deep_sleep_start();
 }
 
