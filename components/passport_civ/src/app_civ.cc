@@ -295,7 +295,7 @@ void civ_start(void) {
     const auto *h = passport_plugin_host();
     if (h && h->keep_awake) h->keep_awake();
 
-    if (bsp_lvgl_lock(200)) {
+    if (bsp_lvgl_lock(1000)) {
         build_ui_locked();
         bsp_lvgl_unlock();
     }
@@ -309,7 +309,7 @@ void civ_stop(void) {
 
     civ_ldn_exit();
 
-    if (bsp_lvgl_lock(200)) {
+    if (bsp_lvgl_lock(1000)) {
         if (s_timer) {
             lv_timer_delete(s_timer);
             s_timer = nullptr;

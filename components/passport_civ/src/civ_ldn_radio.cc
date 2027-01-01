@@ -104,6 +104,7 @@ std::atomic<bool> s_stop_req{false};
 std::atomic<bool> s_req_ldn{false};
 std::atomic<bool> s_req_cancel{false};
 std::atomic<bool> s_locked{false};
+std::atomic<bool> s_pass_busy{false};
 
 enum LdnRxState : uint8_t { ST_IDLE = 0, ST_SCANNING, ST_ASSOCIATING, ST_ASSOCIATED };
 volatile LdnRxState s_rx_state = ST_IDLE;
@@ -850,12 +851,33 @@ bool run_one_ldn_pass() {
         push_log("缺少 prod.keys");
         return false;
     }
+
+    s_pass_busy = true;
+    struct PassCleanupGuard {
+        ~PassCleanupGuard() {
+            esp_wifi_set_promiscuous(false);
+            esp_wifi_internal_reg_rxcb(WIFI_IF_STA, nullptr);
+            esp_wifi_disconnect();
+            esp_wifi_stop();
+            restore_stock_wpa_cb();
+            tx_ring_clear();
+            s_rx_state = ST_IDLE;
+            s_locked = false;
+            s_auth_ok = false;
+            s_have_ip = false;
+            s_got_frame = false;
+            s_assoc_seen = false;
+            s_pass_busy = false;
+        }
+    } pass_guard;
+
     if (!verify_assets_before_use()) {
         return false;
     }
     s_auth_ok = false;
     s_have_ip = false;
     s_got_frame = false;
+    s_assoc_seen = false;
     s_locked = false;
     s_rx_state = ST_IDLE;
 
@@ -909,7 +931,6 @@ bool run_one_ldn_pass() {
     }
     if (!s_have_ip) {
         push_log("未获取到 LDN IP");
-        s_locked = false;
         return false;
     }
 
@@ -924,9 +945,6 @@ bool run_one_ldn_pass() {
         }
     }
 #endif
-    tx_ring_clear();
-    esp_wifi_internal_reg_rxcb(WIFI_IF_STA, nullptr);
-    s_locked = false;
     if (ok) {
         set_ui_state(CIV_UI_DONE, "安装完成，重启游戏载入");
         push_log("安装完成！请重启 Civ7 并载入存档");
@@ -1015,11 +1033,24 @@ bool civ_ldn_enter(void) {
     if (!s_tx_mu) s_tx_mu = xSemaphoreCreateMutex();
     if (!s_nak_q) s_nak_q = xQueueCreate(256, sizeof(uint32_t));
     if (!s_log_q) s_log_q = xQueueCreate(kLogQueueSlots, kLogQueueItemBytes);
+    if (s_nak_q) xQueueReset(s_nak_q);
+    if (s_log_q) xQueueReset(s_log_q);
 
     s_stop_req = false;
     s_req_ldn = false;
     s_req_cancel = false;
+    s_rx_state = ST_IDLE;
+    s_pass_busy = false;
     s_locked = false;
+    s_auth_ok = false;
+    s_have_ip = false;
+    s_got_frame = false;
+    s_assoc_seen = false;
+    s_welcome = false;
+    s_inst_all_done = false;
+    s_inst_done = false;
+    s_inst_ok = false;
+    s_log_seq_init = false;
     s_active = true;
 
     xTaskCreate(console_log_task, "civ-log", 3072, nullptr, 1, &s_log_task);
@@ -1028,7 +1059,14 @@ bool civ_ldn_enter(void) {
                                  nullptr, 4,
                                  (StackType_t *)(audio_workspace::storage + kOffStack),
                                  &s_worker_tcb);
-    return s_worker != nullptr;
+    if (!s_worker) {
+        s_active = false;
+        for (int i = 0; i < 20 && s_log_task != nullptr; i++) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        return false;
+    }
+    return true;
 }
 
 void civ_ldn_exit(void) {
@@ -1052,6 +1090,8 @@ void civ_ldn_exit(void) {
     esp_wifi_set_mac(WIFI_IF_STA, s_factory_mac);
 
     s_active = false;
+    s_rx_state = ST_IDLE;
+    s_pass_busy = false;
     s_locked = false;
     for (int i = 0; i < 20 && s_log_task != nullptr; i++) {
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -1066,7 +1106,7 @@ bool civ_ldn_trigger_or_cancel(void) {
         s_req_cancel = true;
         return true;
     }
-    if (s_rx_state == ST_IDLE) {
+    if (!s_pass_busy.load() && s_rx_state == ST_IDLE) {
         if (!s_keys_ready) {
             set_ui_state(CIV_UI_NO_KEYS, "请先在 /civ 上传 prod.keys");
             return false;
