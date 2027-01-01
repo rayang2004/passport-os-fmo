@@ -122,14 +122,33 @@ volatile bool s_have_ip = false;
 uint8_t s_local_ip[4]{};
 uint8_t s_host_ip[4]{};
 
+constexpr size_t kUdpPayloadOffset = 14 + 20 + 8;
+
+enum TxKind : uint8_t {
+    TX_NONE = 0,
+    TX_FIRECONN,
+    TX_REGISTER,
+    TX_APP_REGISTER,
+    TX_SNAPSHOT,
+    TX_CHAT,
+};
+
+struct TxMeta {
+    uint64_t seq;
+    uint32_t counter;
+    uint32_t slot;
+    int16_t chat_idx;
+    uint8_t kind;
+    bool valid;
+};
+
 // Civ7 game protocol state
 volatile bool s_welcome = false;
 uint32_t s_slot = 1;
 uint64_t s_next_seq = 1;
 uint32_t s_counter = 0;
-uint8_t *s_tx_buf[kTxRingSize]{};
-uint16_t s_tx_len[kTxRingSize]{};
-uint64_t s_tx_seq[kTxRingSize]{};
+char s_lobby_name[24]{};
+TxMeta s_tx_ring[kTxRingSize]{};
 
 // Installer UDP :9027 state
 volatile bool s_inst_all_done = false;
@@ -181,12 +200,7 @@ uint64_t now_ms() { return (uint64_t)(esp_timer_get_time() / 1000LL); }
 
 void tx_ring_clear() {
     if (s_tx_mu && xSemaphoreTake(s_tx_mu, pdMS_TO_TICKS(200)) == pdTRUE) {
-        for (size_t i = 0; i < kTxRingSize; i++) {
-            free(s_tx_buf[i]);
-            s_tx_buf[i] = nullptr;
-            s_tx_len[i] = 0;
-            s_tx_seq[i] = 0;
-        }
+        memset(s_tx_ring, 0, sizeof(s_tx_ring));
         xSemaphoreGive(s_tx_mu);
     }
 }
@@ -202,54 +216,82 @@ int eth_send_udp(uint16_t port, const uint8_t *payload, size_t len, TickType_t w
     return r;
 }
 
-void tx_ring_store(uint64_t seq, const uint8_t *pkt, size_t len) {
-    if (!s_tx_mu || xSemaphoreTake(s_tx_mu, pdMS_TO_TICKS(100)) != pdTRUE) return;
-    size_t i = (size_t)(seq % kTxRingSize);
-    free(s_tx_buf[i]);
-    s_tx_buf[i] = (uint8_t *)malloc(len);
-    if (s_tx_buf[i]) {
-        memcpy(s_tx_buf[i], pkt, len);
-        s_tx_len[i] = (uint16_t)len;
-        s_tx_seq[i] = seq;
+size_t build_game_udp_inplace(const TxMeta &meta, uint8_t *payload, size_t payload_cap) {
+    if (payload_cap < 5) return 0;
+    uint8_t *body = payload + 5;
+    size_t body_cap = payload_cap - 5;
+    size_t body_len = 0;
+    if (meta.kind == TX_FIRECONN) {
+        body_len = civ_build_fireconn_body(s_host_ip, s_lobby_name, body, body_cap);
     } else {
-        s_tx_len[i] = 0;
-        s_tx_seq[i] = 0;
+        if (body_cap < 8) return 0;
+        for (int i = 0; i < 8; i++) body[i] = (uint8_t)((meta.seq >> (8 * i)) & 0xffu);
+        uint8_t *msg = body + 8;
+        size_t msg_cap = body_cap - 8;
+        size_t mlen = 0;
+        switch (meta.kind) {
+            case TX_REGISTER:
+                mlen = civ_build_net_register_msg(meta.counter, msg, msg_cap);
+                break;
+            case TX_APP_REGISTER:
+                mlen = civ_build_net_app_register_msg(meta.counter, meta.slot, msg, msg_cap);
+                break;
+            case TX_SNAPSHOT:
+                mlen = civ_build_net_snapshot_msg(meta.counter, msg, msg_cap);
+                break;
+            case TX_CHAT:
+                if (meta.chat_idx >= 0 && meta.chat_idx < CHAT_LINE_COUNT) {
+                    mlen = civ_build_net_chat_msg(meta.counter, meta.slot,
+                                                  CHAT_LINES[meta.chat_idx], msg, msg_cap);
+                }
+                break;
+            default:
+                break;
+        }
+        if (mlen == 0) return 0;
+        body_len = 8 + mlen;
+    }
+    if (body_len == 0) return 0;
+    return civ_wrap_transport(s_host_ip, 'F', nullptr, body_len, payload, payload_cap);
+}
+
+void send_game_meta(uint8_t kind, uint32_t counter, uint32_t slot, int16_t chat_idx, bool initial) {
+    if (!s_tx_mu || xSemaphoreTake(s_tx_mu, pdMS_TO_TICKS(50)) != pdTRUE) return;
+    uint64_t seq = initial ? 0 : s_next_seq++;
+    TxMeta meta{};
+    meta.seq = seq;
+    meta.counter = counter;
+    meta.slot = slot;
+    meta.chat_idx = chat_idx;
+    meta.kind = kind;
+    meta.valid = true;
+    s_tx_ring[seq % kTxRingSize] = meta;
+
+    uint8_t *eth = ws_eth();
+    size_t plen = build_game_udp_inplace(meta, eth + kUdpPayloadOffset, kEthFrameMax - kUdpPayloadOffset);
+    if (plen > 0) {
+        size_t flen = civ_build_udp_eth_frame(s_adv.peer_mac, s_sta_mac,
+                                              s_local_ip, s_host_ip, CIV_GAME_PORT,
+                                              eth + kUdpPayloadOffset, plen, eth, kEthFrameMax);
+        if (flen > 0) esp_wifi_internal_tx(WIFI_IF_STA, eth, (uint16_t)flen);
     }
     xSemaphoreGive(s_tx_mu);
 }
 
 void tx_ring_resend_try(uint64_t seq) {
     if (!s_tx_mu || xSemaphoreTake(s_tx_mu, 0) != pdTRUE) return;
-    size_t i = (size_t)(seq % kTxRingSize);
-    if (s_tx_buf[i] && s_tx_seq[i] == seq) {
+    const TxMeta &meta = s_tx_ring[seq % kTxRingSize];
+    if (meta.valid && meta.seq == seq) {
         uint8_t *eth = ws_eth();
-        size_t flen = civ_build_udp_eth_frame(s_adv.peer_mac, s_sta_mac,
-                                              s_local_ip, s_host_ip, CIV_GAME_PORT,
-                                              s_tx_buf[i], s_tx_len[i], eth, kEthFrameMax);
-        if (flen > 0) esp_wifi_internal_tx(WIFI_IF_STA, eth, (uint16_t)flen);
+        size_t plen = build_game_udp_inplace(meta, eth + kUdpPayloadOffset, kEthFrameMax - kUdpPayloadOffset);
+        if (plen > 0) {
+            size_t flen = civ_build_udp_eth_frame(s_adv.peer_mac, s_sta_mac,
+                                                  s_local_ip, s_host_ip, CIV_GAME_PORT,
+                                                  eth + kUdpPayloadOffset, plen, eth, kEthFrameMax);
+            if (flen > 0) esp_wifi_internal_tx(WIFI_IF_STA, eth, (uint16_t)flen);
+        }
     }
     xSemaphoreGive(s_tx_mu);
-}
-
-void transport_send(const uint8_t *body, size_t len, bool initial) {
-    size_t plen = 5 + len;
-    uint8_t *pkt = (uint8_t *)malloc(plen);
-    if (!pkt) return;
-    civ_wrap_transport(s_host_ip, 'F', body, len, pkt, plen);
-    uint64_t seq = initial ? 0 : s_next_seq++;
-    eth_send_udp(CIV_GAME_PORT, pkt, plen, pdMS_TO_TICKS(50));
-    tx_ring_store(seq, pkt, plen);
-    free(pkt);
-}
-
-void queue_game_msg(const uint8_t *payload, size_t len) {
-    uint8_t *body = (uint8_t *)malloc(8 + len);
-    if (!body) return;
-    uint64_t seq = s_next_seq;
-    for (int i = 0; i < 8; i++) body[i] = (uint8_t)((seq >> (8 * i)) & 0xffu);
-    memcpy(body + 8, payload, len);
-    transport_send(body, 8 + len, false);
-    free(body);
 }
 
 // ---- wpa_funcs hooks ----
@@ -304,14 +346,13 @@ void console_log_task(void *) {
             push_log(line);
         }
     }
+    s_log_task = nullptr;
     vTaskDelete(nullptr);
 }
 
-void enqueue_console_log(const char *msg) {
-    if (!s_log_q || !msg || !msg[0]) return;
-    char copy[kLogQueueItemBytes];
-    snprintf(copy, sizeof(copy), "%s", msg);
-    (void)xQueueSend(s_log_q, copy, 0);
+void enqueue_console_log(const char line[kLogQueueItemBytes]) {
+    if (!s_log_q || !line || !line[0]) return;
+    (void)xQueueSend(s_log_q, line, 0);
 }
 
 esp_err_t ethernet_rx(void *buffer, uint16_t length, void *eb) {
@@ -543,12 +584,9 @@ bool send_civ7_chat() {
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 
-    char name[24];
-    snprintf(name, sizeof(name), "autoloader-%04X", (unsigned)(esp_random() & 0xffffu));
-    uint8_t fconn[169];
-    size_t flen = civ_build_fireconn_body(s_host_ip, name, fconn, sizeof(fconn));
+    snprintf(s_lobby_name, sizeof(s_lobby_name), "autoloader-%04X", (unsigned)(esp_random() & 0xffffu));
     for (int attempt = 0; attempt < 6 && !s_welcome; attempt++) {
-        transport_send(fconn, flen, true);
+        send_game_meta(TX_FIRECONN, 0, 0, -1, true);
         for (int i = 0; i < 30 && !s_welcome; i++) vTaskDelay(pdMS_TO_TICKS(100));
     }
     if (!s_welcome) {
@@ -556,42 +594,56 @@ bool send_civ7_chat() {
         return false;
     }
 
-    uint8_t msg[1280];
     vTaskDelay(pdMS_TO_TICKS(100));
-    size_t mlen = civ_build_net_register_msg(s_counter++, msg, sizeof(msg));
-    queue_game_msg(msg, mlen);
+    send_game_meta(TX_REGISTER, s_counter++, 0, -1, false);
     vTaskDelay(pdMS_TO_TICKS(200));
-    mlen = civ_build_net_app_register_msg(s_counter++, s_slot, msg, sizeof(msg));
-    queue_game_msg(msg, mlen);
+    send_game_meta(TX_APP_REGISTER, s_counter++, s_slot, -1, false);
     vTaskDelay(pdMS_TO_TICKS(400));
-    mlen = civ_build_net_snapshot_msg(s_counter++, msg, sizeof(msg));
-    queue_game_msg(msg, mlen);
+    send_game_meta(TX_SNAPSHOT, s_counter++, 0, -1, false);
 
     uint64_t t0 = now_ms();
     for (int i = 0; i < CHAT_LINE_COUNT; i++) {
         uint64_t due = t0 + 500 + (uint64_t)(kChatIntervalMs * i);
         while (now_ms() < due) vTaskDelay(pdMS_TO_TICKS(2));
-        mlen = civ_build_net_chat_msg(s_counter++, s_slot, CHAT_LINES[i], msg, sizeof(msg));
-        if (mlen > 0) queue_game_msg(msg, mlen);
+        send_game_meta(TX_CHAT, s_counter++, s_slot, (int16_t)i, false);
     }
     vTaskDelay(pdMS_TO_TICKS(300));
     return true;
 }
 
-bool send_one_chunk(civ_blob_reader_t *r, char tag, uint32_t idx) {
+enum ChunkSendResult : uint8_t {
+    CHUNK_OK = 0,
+    CHUNK_READ_ERR,
+    CHUNK_TX_ERR,
+};
+
+ChunkSendResult send_one_chunk(civ_blob_reader_t *r, civ_blob_reader_t **cache_owner, char tag, uint32_t idx) {
+    if (cache_owner && *cache_owner != r) {
+        r->cached_block = UINT32_MAX;
+        *cache_owner = r;
+    }
     char pkt[16 + CIV_BLOB_UDP_CHUNK];
     int hlen = snprintf(pkt, 16, "%c%u:", tag, (unsigned)idx);
-    if (hlen <= 0 || hlen >= 16) return false;
+    if (hlen <= 0 || hlen >= 16) return CHUNK_READ_ERR;
     size_t blen = 0;
     if (!civ_blob_read_b64_chunk(r, idx, pkt + hlen, CIV_BLOB_UDP_CHUNK, &blen)) {
-        return false;
+        char msg[64];
+        snprintf(msg, sizeof(msg), "读取分片失败 %c#%u", tag, (unsigned)idx);
+        push_log(msg);
+        return CHUNK_READ_ERR;
     }
     int res = -1;
-    for (int k = 0; k < 20 && res != 0; k++) {
+    for (int k = 0; k < 80 && res != 0 && !s_stop_req.load(); k++) {
         res = eth_send_udp(CIV_INSTALLER_PORT, (const uint8_t *)pkt, (size_t)hlen + blen, pdMS_TO_TICKS(50));
-        if (res != 0) vTaskDelay(pdMS_TO_TICKS(1));
+        if (res != 0) vTaskDelay(pdMS_TO_TICKS(k < 10 ? 2 : 10));
     }
-    return res == 0;
+    if (res != 0) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "UDP发送失败 %c#%u (rc=%d)", tag, (unsigned)idx, res);
+        push_log(msg);
+        return CHUNK_TX_ERR;
+    }
+    return CHUNK_OK;
 }
 
 bool run_udp_installer() {
@@ -611,7 +663,17 @@ bool run_udp_installer() {
         }
     } guard{storage_held, host};
 
+    struct InflaterGuard {
+        civ_blob_inflater_t *inf;
+        ~InflaterGuard() { civ_blob_inflater_destroy(inf); }
+    } inf_guard{civ_blob_inflater_create()};
+    if (!inf_guard.inf) {
+        push_log("解压器内存不足，中止传输");
+        return false;
+    }
+
     civ_blob_reader_t tpl_r{}, apply_r{};
+    civ_blob_reader_t *cache_owner = nullptr;
     uint8_t *cache = ws_civb_cache();
 
     bool ok_tpl = civ_blob_open(&tpl_r, CIV_BLOB_KIND_TPL, CIV_BUILTIN_TPL_PTR, CIV_BUILTIN_TPL_LEN,
@@ -624,6 +686,8 @@ bool run_udp_installer() {
         push_log("模板或安装脚本读取失败");
         return false;
     }
+    civ_blob_reader_set_inflater(&tpl_r, inf_guard.inf);
+    civ_blob_reader_set_inflater(&apply_r, inf_guard.inf);
 
     uint32_t total = tpl_r.chunk_count + apply_r.chunk_count;
     uint32_t sent = 0;
@@ -652,43 +716,72 @@ bool run_udp_installer() {
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 
-    for (uint32_t i = 0; i < apply_r.chunk_count && !s_inst_all_done; i++) {
-        if (!send_one_chunk(&apply_r, 'J', i)) {
+    int consec_tx_err = 0;
+    for (uint32_t i = 0; i < apply_r.chunk_count && !s_inst_all_done && !s_stop_req.load(); i++) {
+        ChunkSendResult cr = send_one_chunk(&apply_r, &cache_owner, 'J', i);
+        if (cr == CHUNK_READ_ERR) {
             push_log("安装脚本分片读取失败，中止传输");
             return false;
         }
+        if (cr == CHUNK_TX_ERR) {
+            if (++consec_tx_err >= 5) {
+                push_log("安装脚本连续发送失败，中止传输");
+                return false;
+            }
+        } else {
+            consec_tx_err = 0;
+        }
         sent++;
         if ((sent & 0x07u) == 0 || sent == total) set_progress(sent, total, naks);
-        vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDelay(pdMS_TO_TICKS(3));
     }
-    for (uint32_t i = 0; i < tpl_r.chunk_count && !s_inst_all_done; i++) {
-        if (!send_one_chunk(&tpl_r, 'T', i)) {
+    consec_tx_err = 0;
+    for (uint32_t i = 0; i < tpl_r.chunk_count && !s_inst_all_done && !s_stop_req.load(); i++) {
+        ChunkSendResult cr = send_one_chunk(&tpl_r, &cache_owner, 'T', i);
+        if (cr == CHUNK_READ_ERR) {
             push_log("存档模板分片读取失败，中止传输");
             return false;
         }
+        if (cr == CHUNK_TX_ERR) {
+            if (++consec_tx_err >= 5) {
+                push_log("存档模板连续发送失败，中止传输");
+                return false;
+            }
+        } else {
+            consec_tx_err = 0;
+        }
         sent++;
         if ((sent & 0x0fu) == 0 || sent == total) set_progress(sent, total, naks);
-        vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDelay(pdMS_TO_TICKS(3));
     }
 
     set_ui_state(CIV_UI_REPAIRING, "等待主机确认/补包...");
     const int64_t deadline = esp_timer_get_time() + 45LL * 1000 * 1000;
-    while (!s_inst_done && esp_timer_get_time() < deadline) {
+    consec_tx_err = 0;
+    while (!s_inst_done && !s_stop_req.load() && esp_timer_get_time() < deadline) {
         eth_send_udp(CIV_INSTALLER_PORT, (const uint8_t *)"G", 1, pdMS_TO_TICKS(50));
         vTaskDelay(pdMS_TO_TICKS(150));
         uint32_t v = 0;
         while (s_nak_q && xQueueReceive(s_nak_q, &v, 0) == pdTRUE) {
             uint32_t kind = (v >> 16) & 0xffu;
             uint32_t idx = v & 0xffffu;
-            bool ok = (kind == 0) ? send_one_chunk(&tpl_r, 'T', idx)
-                                  : send_one_chunk(&apply_r, 'J', idx);
-            if (!ok) {
+            ChunkSendResult cr = (kind == 0) ? send_one_chunk(&tpl_r, &cache_owner, 'T', idx)
+                                             : send_one_chunk(&apply_r, &cache_owner, 'J', idx);
+            if (cr == CHUNK_READ_ERR) {
                 push_log("补包分片读取失败，中止传输");
                 return false;
             }
+            if (cr == CHUNK_TX_ERR) {
+                if (++consec_tx_err >= 5) {
+                    push_log("补包连续发送失败，中止传输");
+                    return false;
+                }
+            } else {
+                consec_tx_err = 0;
+            }
             naks++;
             set_progress(sent, total, naks);
-            vTaskDelay(pdMS_TO_TICKS(2));
+            vTaskDelay(pdMS_TO_TICKS(3));
         }
     }
     if (s_inst_done && s_inst_ok) {
@@ -929,7 +1022,7 @@ bool civ_ldn_enter(void) {
     s_locked = false;
     s_active = true;
 
-    xTaskCreate(console_log_task, "civ-log", 2560, nullptr, 1, &s_log_task);
+    xTaskCreate(console_log_task, "civ-log", 3072, nullptr, 1, &s_log_task);
     s_worker = xTaskCreateStatic(worker_task, "civ-ldn",
                                  (uint32_t)(kWorkerStackBytes / sizeof(StackType_t)),
                                  nullptr, 4,
@@ -960,6 +1053,9 @@ void civ_ldn_exit(void) {
 
     s_active = false;
     s_locked = false;
+    for (int i = 0; i < 20 && s_log_task != nullptr; i++) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
     vTaskDelay(pdMS_TO_TICKS(150));
     WifiManager::GetInstance().StartStation();
 }

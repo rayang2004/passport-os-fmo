@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -64,6 +65,7 @@ std::atomic<bool> s_running{false};
 std::atomic<int> s_scroll_back{0};
 bool s_ws_owned = false;
 uint32_t s_last_awake_ms = 0;
+civ_runtime_snapshot_t *s_ui_snap = nullptr;
 
 const char *state_badge_text(civ_ui_state_t st) {
     switch (st) {
@@ -106,9 +108,9 @@ const char *short_src(civ_blob_source_t s) {
 
 void update_ui_locked() {
     const auto *h = passport_plugin_host();
-    if (!h || !s_screen) return;
+    if (!h || !s_screen || !s_ui_snap) return;
 
-    civ_runtime_snapshot_t snap{};
+    civ_runtime_snapshot_t &snap = *s_ui_snap;
     civ_ldn_get_snapshot(&snap);
 
     h->pixel_label_set_text(s_lbl_badge, state_badge_text(snap.state));
@@ -280,6 +282,12 @@ void civ_start(void) {
     if (s_running.load()) return;
     s_ws_owned = audio_workspace::acquire(audio_workspace::Owner::Plugin);
     if (!s_ws_owned) return;
+    s_ui_snap = static_cast<civ_runtime_snapshot_t *>(std::calloc(1, sizeof(civ_runtime_snapshot_t)));
+    if (!s_ui_snap) {
+        audio_workspace::release(audio_workspace::Owner::Plugin);
+        s_ws_owned = false;
+        return;
+    }
     s_scroll_back = 0;
     s_running = true;
     s_last_awake_ms = lv_tick_get();
@@ -309,6 +317,10 @@ void civ_stop(void) {
         if (s_screen) {
             lv_obj_delete(s_screen);
             s_screen = nullptr;
+        }
+        if (s_ui_snap) {
+            std::free(s_ui_snap);
+            s_ui_snap = nullptr;
         }
         bsp_lvgl_unlock();
     }

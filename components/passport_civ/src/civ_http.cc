@@ -1,5 +1,6 @@
 #include "civ_http.h"
 
+#include "bsp_audio_workspace.h"
 #include "civ_blob_store.h"
 #include "civ_keys.h"
 #include "passport_plugin.h"
@@ -12,7 +13,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string>
 
 extern const uint8_t _binary_civ_setup_html_gz_start[];
 extern const uint8_t _binary_civ_setup_html_gz_end[];
@@ -43,6 +43,28 @@ std::atomic<bool> s_busy{false};
 struct BusyGuard {
     BusyGuard() { s_busy = true; }
     ~BusyGuard() { s_busy = false; }
+};
+
+struct BlobCacheBuf {
+    uint8_t *ptr = nullptr;
+    bool owns_ws = false;
+    bool owns_heap = false;
+
+    BlobCacheBuf() {
+        static_assert(CIV_BLOB_CACHE_BYTES <= audio_workspace::kAuxBytes,
+                      "CIVB cache exceeds audio_workspace::kAuxBytes");
+        if (audio_workspace::acquire(audio_workspace::Owner::Plugin)) {
+            ptr = audio_workspace::aux();
+            owns_ws = true;
+        } else {
+            ptr = static_cast<uint8_t *>(std::malloc(CIV_BLOB_CACHE_BYTES));
+            owns_heap = (ptr != nullptr);
+        }
+    }
+    ~BlobCacheBuf() {
+        if (owns_heap) std::free(ptr);
+        if (owns_ws) audio_workspace::release(audio_workspace::Owner::Plugin);
+    }
 };
 
 bool auth_ok(httpd_req_t *req) {
@@ -132,18 +154,27 @@ esp_err_t handler_keys_post(httpd_req_t *req) {
     if (req->content_len <= 0 || req->content_len > 32768) {
         return send_json(req, "400 Bad Request", "{\"error\":\"size\"}");
     }
-    std::string buf(static_cast<size_t>(req->content_len), '\0');
+    const size_t total_len = static_cast<size_t>(req->content_len);
+    char *buf = static_cast<char *>(std::malloc(total_len));
+    if (!buf) {
+        return send_json(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
+    }
     int received = 0;
     while (received < req->content_len) {
-        int n = httpd_req_recv(req, buf.data() + received, req->content_len - received);
-        if (n <= 0) return send_json(req, "400 Bad Request", "{\"error\":\"recv\"}");
+        int n = httpd_req_recv(req, buf + received, req->content_len - received);
+        if (n <= 0) {
+            memset(buf, 0, total_len);
+            std::free(buf);
+            return send_json(req, "400 Bad Request", "{\"error\":\"recv\"}");
+        }
         received += n;
     }
 
     civ_keys_t keys{};
     char err[96]{};
-    bool ok = civ_keys_parse_text(buf.data(), (size_t)received, &keys, err, sizeof(err));
-    memset(buf.data(), 0, buf.size());
+    bool ok = civ_keys_parse_text(buf, static_cast<size_t>(received), &keys, err, sizeof(err));
+    memset(buf, 0, total_len);
+    std::free(buf);
     if (!ok) {
         auto *o = cJSON_CreateObject();
         cJSON_AddStringToObject(o, "error", err[0] ? err : "invalid keys");
@@ -250,15 +281,16 @@ esp_err_t handler_blob_post(httpd_req_t *req) {
         return send_json(req, "400 Bad Request", "{\"error\":\"bad_header\"}");
     }
 
+    BlobCacheBuf cache_buf;
     uint8_t *cache = nullptr;
     size_t cache_cap = 0;
     if (info.source == CIV_BLOB_SRC_CUSTOM_CIVB) {
-        cache = (uint8_t *)std::malloc(CIV_BLOB_CACHE_BYTES);
-        if (!cache) {
+        if (!cache_buf.ptr) {
             std::remove(tmp_path);
             h->storage_release();
             return send_json(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
         }
+        cache = cache_buf.ptr;
         cache_cap = CIV_BLOB_CACHE_BYTES;
     }
 
@@ -266,7 +298,6 @@ esp_err_t handler_blob_post(httpd_req_t *req) {
     expected.raw_size = info.raw_size;
     bool verified = civ_blob_verify_full(bkind, nullptr, 0, tmp_path, cache, cache_cap,
                                          has_sha_param ? &expected : nullptr, &vres);
-    std::free(cache);
     if (!verified) {
         std::remove(tmp_path);
         h->storage_release();
@@ -311,11 +342,12 @@ esp_err_t handler_verify(httpd_req_t *req) {
     const auto *h = passport_plugin_host();
     bool held = (h && h->storage_acquire) ? (h->storage_acquire(false) == ESP_OK) : false;
 
-    uint8_t *cache = (uint8_t *)std::malloc(CIV_BLOB_CACHE_BYTES);
-    if (!cache) {
+    BlobCacheBuf cache_buf;
+    if (!cache_buf.ptr) {
         if (held && h && h->storage_release) h->storage_release();
         return send_json(req, "500 Internal Server Error", "{\"error\":\"oom\"}");
     }
+    uint8_t *cache = cache_buf.ptr;
 
     auto *root = cJSON_CreateObject();
     bool all_ok = true;
@@ -344,7 +376,6 @@ esp_err_t handler_verify(httpd_req_t *req) {
         cJSON_AddItemToObject(root, it.name, o);
     }
 
-    std::free(cache);
     if (held && h && h->storage_release) h->storage_release();
 
     cJSON_AddBoolToObject(root, "ok", all_ok);

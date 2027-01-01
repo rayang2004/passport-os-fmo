@@ -380,7 +380,7 @@ esp_err_t civ_nhole_start(void) {
     }
     while (xSemaphoreTake(s_dns_ready, 0) == pdTRUE) {}
     s_dns_ok = false;
-    if (xTaskCreate(dns_task, "civ-dns", 3584, NULL, 3, NULL) != pdPASS) {
+    if (xTaskCreate(dns_task, "civ-dns", 4608, NULL, 3, NULL) != pdPASS) {
         civ_nhole_stop();
         return ESP_FAIL;
     }

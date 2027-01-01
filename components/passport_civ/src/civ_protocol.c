@@ -78,7 +78,7 @@ size_t civ_build_udp_eth_frame(const uint8_t dst_mac[6], const uint8_t src_mac[6
     udp[2] = (uint8_t)(port >> 8); udp[3] = (uint8_t)(port & 0xffu);
     udp[4] = (uint8_t)(udp_len >> 8); udp[5] = (uint8_t)(udp_len & 0xffu);
     udp[6] = 0; udp[7] = 0;
-    if (payload && payload_len > 0) memcpy(udp + 8, payload, payload_len);
+    if (payload && payload_len > 0 && udp + 8 != payload) memmove(udp + 8, payload, payload_len);
 
     uint32_t usum = sum16(src_ip, 4) + sum16(dst_ip, 4) + 17u + (uint32_t)udp_len + sum16(udp, udp_len);
     uint16_t uck = fold_cksum(usum);

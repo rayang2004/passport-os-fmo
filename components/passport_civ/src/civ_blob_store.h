@@ -78,6 +78,8 @@ typedef struct {
     bool valid;
 } civ_blob_info_t;
 
+typedef struct civ_blob_inflater civ_blob_inflater_t;
+
 typedef struct {
     civ_blob_kind_t kind;
     civ_blob_source_t source;
@@ -92,10 +94,15 @@ typedef struct {
     char file_path[64];
     uint8_t *cache;
     size_t cache_cap;
+    civ_blob_inflater_t *inflater;
     uint32_t cached_block;   /* UINT32_MAX when empty */
     uint32_t cached_raw_len;
     bool valid;
 } civ_blob_reader_t;
+
+civ_blob_inflater_t *civ_blob_inflater_create(void);
+void civ_blob_inflater_destroy(civ_blob_inflater_t *inf);
+void civ_blob_reader_set_inflater(civ_blob_reader_t *r, civ_blob_inflater_t *inf);
 
 size_t civ_b64_encoded_len(size_t raw_len);
 size_t civ_base64_encode(const uint8_t *in, size_t len, char *out, size_t out_cap);

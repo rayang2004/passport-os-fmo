@@ -10,15 +10,22 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs.h"
-#if __has_include("rom/miniz.h")
+#include <fcntl.h>
+#include <unistd.h>
+#if __has_include("miniz.h")
+#include "miniz.h"
+#define CIV_USE_ROM_MINIZ 1
+#elif __has_include("rom/miniz.h")
 #include "rom/miniz.h"
 #define CIV_USE_ROM_MINIZ 1
 #elif __has_include("esp32c3/rom/miniz.h")
 #include "esp32c3/rom/miniz.h"
 #define CIV_USE_ROM_MINIZ 1
 #else
-#define CIV_USE_ROM_MINIZ 0
+#error "ESP_PLATFORM build requires ROM miniz.h for CIVB decompression"
 #endif
 static const char *TAG = "civ_blob";
 #else
@@ -162,12 +169,123 @@ const char *civ_verify_err_name(civ_verify_err_t err) {
     }
 }
 
-static bool inflate_raw_block(const uint8_t *src, size_t src_len,
-                              uint8_t *dst, size_t dst_expected) {
 #if CIV_USE_ROM_MINIZ
-    size_t n = tinfl_decompress_mem_to_mem(dst, dst_expected, src, src_len, 0);
-    return n == dst_expected;
-#elif !defined(ESP_PLATFORM)
+struct civ_blob_inflater {
+    tinfl_decompressor decomp;
+    uint8_t in_buf[2048];
+};
+
+civ_blob_inflater_t *civ_blob_inflater_create(void) {
+    /* Allocated once per streaming/verify session (~13 KiB) instead of per block. */
+    return (civ_blob_inflater_t *)calloc(1, sizeof(civ_blob_inflater_t));
+}
+
+void civ_blob_inflater_destroy(civ_blob_inflater_t *inf) {
+    free(inf);
+}
+
+static bool read_exact_fd(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+static bool inflate_raw_block_with(const uint8_t *src, size_t src_len,
+                                   uint8_t *dst, size_t dst_expected,
+                                   civ_blob_inflater_t *inf) {
+    bool owned = false;
+    if (!inf) {
+        inf = civ_blob_inflater_create();
+        if (!inf) return false;
+        owned = true;
+    }
+    tinfl_init(&inf->decomp);
+    size_t in_len = src_len;
+    size_t out_len = dst_expected;
+    tinfl_status st = tinfl_decompress(
+        &inf->decomp, src, &in_len, dst, dst, &out_len,
+        TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    if (owned) civ_blob_inflater_destroy(inf);
+    return st == TINFL_STATUS_DONE && out_len == dst_expected;
+}
+
+static bool inflate_raw_file_miniz_fd(int fd, size_t src_remaining,
+                                      uint8_t *dst, size_t dst_expected,
+                                      civ_blob_inflater_t *inf) {
+    bool owned = false;
+    if (!inf) {
+        inf = civ_blob_inflater_create();
+        if (!inf) return false;
+        owned = true;
+    }
+    tinfl_init(&inf->decomp);
+    size_t in_avail = 0;
+    size_t out_pos = 0;
+    bool need_more = true;
+    bool ok = false;
+
+    for (;;) {
+        size_t read_now = 0;
+        if ((in_avail == 0 || need_more) && in_avail < sizeof(inf->in_buf) && src_remaining > 0) {
+            size_t want = sizeof(inf->in_buf) - in_avail;
+            if (want > src_remaining) want = src_remaining;
+            if (!read_exact_fd(fd, inf->in_buf + in_avail, want)) break;
+            read_now = want;
+            in_avail += want;
+            src_remaining -= want;
+        }
+
+        size_t in_bytes = in_avail;
+        size_t out_bytes = dst_expected - out_pos;
+        uint32_t flags = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF |
+                         (src_remaining > 0 ? TINFL_FLAG_HAS_MORE_INPUT : 0u);
+        tinfl_status st = tinfl_decompress(
+            &inf->decomp, inf->in_buf, &in_bytes, dst, dst + out_pos, &out_bytes, flags);
+
+        if (in_bytes > in_avail || out_bytes > dst_expected - out_pos) break;
+        in_avail -= in_bytes;
+        out_pos += out_bytes;
+        if (in_avail > 0 && in_bytes > 0) {
+            memmove(inf->in_buf, inf->in_buf + in_bytes, in_avail);
+        }
+
+        if (st == TINFL_STATUS_DONE) {
+            ok = (out_pos == dst_expected);
+            break;
+        }
+        if (st < TINFL_STATUS_DONE) break;
+        need_more = (st == TINFL_STATUS_NEEDS_MORE_INPUT);
+        if (need_more && src_remaining == 0) break;
+        if (st == TINFL_STATUS_HAS_MORE_OUTPUT && out_pos >= dst_expected) break;
+        if (in_bytes == 0 && out_bytes == 0 && read_now == 0) break;
+    }
+
+    if (owned) civ_blob_inflater_destroy(inf);
+    return ok;
+}
+#else
+struct civ_blob_inflater {
+    int unused;
+};
+
+civ_blob_inflater_t *civ_blob_inflater_create(void) {
+    return NULL;
+}
+
+void civ_blob_inflater_destroy(civ_blob_inflater_t *inf) {
+    (void)inf;
+}
+
+static bool inflate_raw_block_with(const uint8_t *src, size_t src_len,
+                                   uint8_t *dst, size_t dst_expected,
+                                   civ_blob_inflater_t *inf) {
+    (void)inf;
+#if !defined(ESP_PLATFORM)
     z_stream strm;
     memset(&strm, 0, sizeof(strm));
     if (inflateInit2(&strm, -15) != Z_OK) return false;
@@ -183,6 +301,11 @@ static bool inflate_raw_block(const uint8_t *src, size_t src_len,
     (void)src; (void)src_len; (void)dst; (void)dst_expected;
     return false;
 #endif
+}
+#endif
+
+void civ_blob_reader_set_inflater(civ_blob_reader_t *r, civ_blob_inflater_t *inf) {
+    if (r) r->inflater = inf;
 }
 
 static bool parse_civb_header(const uint8_t hdr[CIVB_HEADER_SIZE],
@@ -351,7 +474,9 @@ static bool load_civb_block_mem(civ_blob_reader_t *r, uint32_t block_idx) {
         if (ssz != expected) return false;
         memcpy(r->cache, r->mem_data + off, expected);
     } else if (flg == CIVB_FLAG_DEFLATE_RAW) {
-        if (!inflate_raw_block(r->mem_data + off, ssz, r->cache, expected)) return false;
+        if (!inflate_raw_block_with(r->mem_data + off, ssz, r->cache, expected, r->inflater)) {
+            return false;
+        }
     } else {
         return false;
     }
@@ -364,6 +489,38 @@ static bool load_civb_block_file(civ_blob_reader_t *r, uint32_t block_idx) {
     if (r->cached_block == block_idx) return true;
     if (block_idx >= r->block_count || !r->file_path[0] || !r->cache) return false;
 
+#if CIV_USE_ROM_MINIZ
+    /* Use POSIX fd directly: avoids newlib's 1 KiB stdio buffer and _IONBF 1-byte refill loop. */
+    int fd = open(r->file_path, O_RDONLY);
+    if (fd < 0) return false;
+    off_t idx_off = (off_t)(CIVB_HEADER_SIZE + (size_t)block_idx * CIVB_ENTRY_SIZE);
+    if (lseek(fd, idx_off, SEEK_SET) != idx_off) {
+        close(fd); return false;
+    }
+    uint8_t e[CIVB_ENTRY_SIZE];
+    if (!read_exact_fd(fd, e, sizeof(e))) { close(fd); return false; }
+    uint32_t off = get_u32le(e);
+    uint32_t ssz = get_u32le(e + 4);
+    uint32_t flg = get_u32le(e + 8);
+
+    uint32_t raw_start = block_idx * r->block_raw_size;
+    uint32_t expected = r->raw_size - raw_start;
+    if (expected > r->block_raw_size) expected = r->block_raw_size;
+    if (expected > r->cache_cap) { close(fd); return false; }
+
+    if (lseek(fd, (off_t)off, SEEK_SET) != (off_t)off) { close(fd); return false; }
+    bool ok = false;
+    if (flg == 0u) {
+        ok = (ssz == expected) && read_exact_fd(fd, r->cache, expected);
+    } else if (flg == CIVB_FLAG_DEFLATE_RAW) {
+        ok = (ssz > 0) && inflate_raw_file_miniz_fd(fd, ssz, r->cache, expected, r->inflater);
+    }
+    close(fd);
+    if (!ok) return false;
+    r->cached_block = block_idx;
+    r->cached_raw_len = expected;
+    return true;
+#else
     FILE *f = fopen(r->file_path, "rb");
     if (!f) return false;
     if (fseek(f, (long)(CIVB_HEADER_SIZE + (size_t)block_idx * CIVB_ENTRY_SIZE), SEEK_SET) != 0) {
@@ -390,7 +547,7 @@ static bool load_civb_block_file(civ_blob_reader_t *r, uint32_t block_idx) {
         uint8_t *comp = (uint8_t *)malloc(ssz);
         if (!comp) { fclose(f); return false; }
         bool ok = (fread(comp, 1, ssz, f) == ssz) &&
-                  inflate_raw_block(comp, ssz, r->cache, expected);
+                  inflate_raw_block_with(comp, ssz, r->cache, expected, r->inflater);
         free(comp);
         fclose(f);
         if (!ok) return false;
@@ -405,6 +562,7 @@ static bool load_civb_block_file(civ_blob_reader_t *r, uint32_t block_idx) {
     r->cached_block = block_idx;
     r->cached_raw_len = expected;
     return true;
+#endif
 }
 
 static bool read_raw_slice(civ_blob_reader_t *r, uint32_t raw_off,
@@ -569,7 +727,7 @@ bool civ_blob_verify_full(civ_blob_kind_t kind,
             fail_verify(out, CIV_VERIFY_IO_ERR, "open raw file failed");
             return false;
         }
-        uint8_t buf[2048];
+        uint8_t buf[512];
         while (total_seen < r.raw_size) {
             size_t want = r.raw_size - total_seen;
             if (want > sizeof(buf)) want = sizeof(buf);
@@ -611,14 +769,27 @@ bool civ_blob_verify_full(civ_blob_kind_t kind,
                 memcpy(tail, win + wlen - tail_len, tail_len);
             }
             total_seen += (uint32_t)n;
+#ifdef ESP_PLATFORM
+            if ((total_seen & 0x3fffu) == 0u) vTaskDelay(1);
+#endif
         }
         fclose(f);
     } else {
+        civ_blob_inflater_t *inf = civ_blob_inflater_create();
+#if CIV_USE_ROM_MINIZ
+        if (!inf) {
+            mbedtls_sha256_free(&sctx);
+            fail_verify(out, CIV_VERIFY_IO_ERR, "inflater alloc failed");
+            return false;
+        }
+#endif
+        civ_blob_reader_set_inflater(&r, inf);
         for (uint32_t b = 0; b < r.block_count; b++) {
             bool ok = (r.source == CIV_BLOB_SRC_BUILTIN)
                           ? load_civb_block_mem(&r, b)
                           : load_civb_block_file(&r, b);
             if (!ok) {
+                civ_blob_inflater_destroy(inf);
                 mbedtls_sha256_free(&sctx);
                 fail_verify(out, CIV_VERIFY_DECOMPRESS_ERR, "block decompress failed");
                 return false;
@@ -641,6 +812,7 @@ bool civ_blob_verify_full(civ_blob_kind_t kind,
                     }
                 }
                 if (!ascii_ok) {
+                    civ_blob_inflater_destroy(inf);
                     mbedtls_sha256_free(&sctx);
                     fail_verify(out, CIV_VERIFY_BAD_ASCII, "bootstrap contains non-ASCII or NUL");
                     return false;
@@ -659,7 +831,11 @@ bool civ_blob_verify_full(civ_blob_kind_t kind,
                 memcpy(tail, buf + n - tail_len, tail_len);
             }
             total_seen += (uint32_t)n;
+#ifdef ESP_PLATFORM
+            if ((b & 3u) == 3u) vTaskDelay(1);
+#endif
         }
+        civ_blob_inflater_destroy(inf);
     }
 
     uint32_t final_crc = ~crc;
